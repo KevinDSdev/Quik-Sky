@@ -1,0 +1,3 @@
+To get started import the package and then go to tool -> Physical Atmosphere -> Quick setup in Current Scene
+
+For best visual quality Enable SCGI, SSR, and drag and drop the provided global volume in to ur scene
