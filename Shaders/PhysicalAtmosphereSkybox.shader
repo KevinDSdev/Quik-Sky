@@ -129,9 +129,9 @@ Shader "PhysicalAtmosphere/Skybox"
 
                 float3 celestialDiscs = sunDisc + moon.discRadiance + starlight;
 
-                // Multi-Layer Procedural Sky Clouds (up to 6 altitude-sorted layers)
+                // Multi-Layer Procedural Sky Clouds (Mode 1 = Layered Shells; Mode 2 = Volumetric3D renders in RenderGraph pass)
                 // Sun, Moon, Stars & Milky Way pass realistically through translucent clouds!
-                if (_PA_CloudGlobal.x >= 0.5 && _PA_CloudGlobal.y > 0.5)
+                if (_PA_CloudGlobal.x >= 0.5 && _PA_CloudGlobal.x < 1.5 && _PA_CloudGlobal.y > 0.5)
                 {
                     PACloudResult clouds = EvaluateProceduralClouds(
                         worldPosKm,

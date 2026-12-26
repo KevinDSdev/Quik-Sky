@@ -166,6 +166,9 @@ namespace PhysicalAtmosphere.Editor
                     CreateCachedEditor(ctrl.profile, null, ref m_ProfileEditor);
                     if (m_ProfileEditor != null)
                     {
+                        if (m_ProfileEditor is PhysicalAtmosphereProfileEditor profileEditor)
+                            profileEditor.ShowPresetButtons = false;
+
                         EditorGUI.BeginChangeCheck();
                         m_ProfileEditor.OnInspectorGUI();
                         if (EditorGUI.EndChangeCheck())

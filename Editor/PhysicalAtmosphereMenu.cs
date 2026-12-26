@@ -12,6 +12,7 @@ namespace PhysicalAtmosphere.Editor
         private const string RootFolder = "Assets/PhysicalAtmosphere";
         private const string MaterialsFolder = RootFolder + "/Materials";
         private const string ProfilesFolder = RootFolder + "/Profiles";
+        private const string RootGlobalVolumePrefabPath = RootFolder + "/Global Volume.prefab";
         private const string DefaultMaterialPath = MaterialsFolder + "/PhysicalAtmosphereSkybox.mat";
         private const string DefaultProfilePath = ProfilesFolder + "/DefaultEarthProfile.asset";
         private const string DefaultVolumeProfilePath = ProfilesFolder + "/PhysicalAtmosphere_AgX_Volume.asset";
@@ -35,17 +36,23 @@ namespace PhysicalAtmosphere.Editor
             // 2. Wire up resources (Compute shader, Skybox material, Profile, Sun light)
             EnsureResourcesOnController(ctrl);
 
-            // 3. Ensure AgX Tonemapping + subtle Bloom Global Volume so HDR skies render naturally
+            // 3. Add root Global Volume prefab from Assets/PhysicalAtmosphere/Global Volume.prefab (if not already in scene)
+            EnsureRootGlobalVolumePrefab();
+
+            // 4. Ensure AgX Tonemapping + subtle Bloom Global Volume (strictly at most one, skipped if already covered)
             EnsureAgXPostProcessVolume();
 
-            // 4. Configure URP Screen Space Reflections (reflectSky = true) and disable legacy Unity flat fog
+            // 5. Enable Post Processing on scene cameras if not already checked
+            EnsureCameraPostProcessingEnabled();
+
+            // 6. Configure URP Screen Space Reflections (reflectSky = true) and disable legacy Unity flat fog
             ConfigureSSRForAtmosphere();
             RenderSettings.fog = false;
 
-            // 5. Add URP Renderer Feature to active renderer asset if not already present
+            // 7. Add URP Renderer Feature to active renderer asset if not already present
             AddRendererFeatureToActiveURP();
 
-            // 6. Force immediate LUT generation, GGX reflection cubemap, & scene sync
+            // 8. Force immediate LUT generation & scene sync
             ctrl.MarkAllDirty();
             ctrl.UpdateAtmosphere(forceImmediate: true);
 
@@ -363,20 +370,84 @@ namespace PhysicalAtmosphere.Editor
             EditorUtility.SetDirty(ctrl);
         }
 
-        private static void EnsureAgXPostProcessVolume()
+        private static void EnsureRootGlobalVolumePrefab()
         {
-            // Look for an existing global volume that already overrides Tonemapping
-            Volume[] volumes = UnityEngine.Object.FindObjectsByType<Volume>();
-            foreach (var v in volumes)
+            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(RootGlobalVolumePrefabPath);
+            if (prefab == null)
+                return;
+
+            var prefabVol = prefab.GetComponent<Volume>();
+            var prefabProfile = prefabVol != null ? prefabVol.sharedProfile : null;
+
+            // Check if this Global Volume prefab (or its VolumeProfile) is already present in the scene
+            Volume[] existingVolumes = UnityEngine.Object.FindObjectsByType<Volume>();
+            foreach (var v in existingVolumes)
             {
-                if (v.isGlobal && v.sharedProfile != null && v.sharedProfile.TryGet<Tonemapping>(out var tm) && tm.active && tm.mode.overrideState)
-                {
-                    // Respect user's existing global tonemapping setup
+                if (v == null)
+                    continue;
+
+                if (PrefabUtility.GetCorrespondingObjectFromSource(v.gameObject) == prefab)
                     return;
+
+                if (prefabProfile != null && v.isGlobal && v.sharedProfile == prefabProfile)
+                    return;
+            }
+
+            var instance = PrefabUtility.InstantiatePrefab(prefab) as GameObject;
+            if (instance != null)
+            {
+                Undo.RegisterCreatedObjectUndo(instance, "Add Physical Atmosphere Global Volume");
+                EditorUtility.SetDirty(instance);
+            }
+        }
+
+        private static void EnsureCameraPostProcessingEnabled()
+        {
+            Camera[] cameras = UnityEngine.Object.FindObjectsByType<Camera>();
+            int enabledCount = 0;
+
+            foreach (var cam in cameras)
+            {
+                if (cam == null)
+                    continue;
+
+                var camData = cam.GetUniversalAdditionalCameraData();
+                if (camData != null && !camData.renderPostProcessing)
+                {
+                    Undo.RecordObject(camData, "Enable Camera Post Processing");
+                    camData.renderPostProcessing = true;
+                    EditorUtility.SetDirty(camData);
+                    enabledCount++;
                 }
             }
 
-            var volProfile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(DefaultVolumeProfilePath);
+            if (enabledCount > 0)
+                Debug.Log($"[Physical Atmosphere] Enabled Post Processing on {enabledCount} camera(s).");
+        }
+
+        private static void EnsureAgXPostProcessVolume()
+        {
+            const string agxVolumeName = "Atmosphere Post-Process Volume (AgX)";
+            var existingProfile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(DefaultVolumeProfilePath);
+
+            // Prevent duplicate AgX volumes: skip if one already exists by name, profile, or active Tonemapping
+            Volume[] volumes = UnityEngine.Object.FindObjectsByType<Volume>();
+            foreach (var v in volumes)
+            {
+                if (v == null)
+                    continue;
+
+                if (v.gameObject.name == agxVolumeName)
+                    return;
+
+                if (existingProfile != null && v.isGlobal && v.sharedProfile == existingProfile)
+                    return;
+
+                if (v.isGlobal && v.sharedProfile != null && v.sharedProfile.TryGet<Tonemapping>(out var tm) && tm.active && tm.mode.overrideState)
+                    return;
+            }
+
+            var volProfile = existingProfile;
             if (volProfile == null)
             {
                 volProfile = ScriptableObject.CreateInstance<VolumeProfile>();
@@ -397,7 +468,7 @@ namespace PhysicalAtmosphere.Editor
                 AssetDatabase.SaveAssets();
             }
 
-            var volGo = new GameObject("Atmosphere Post-Process Volume (AgX)");
+            var volGo = new GameObject(agxVolumeName);
             Undo.RegisterCreatedObjectUndo(volGo, "Create AgX Volume");
             var vol = volGo.AddComponent<Volume>();
             vol.isGlobal = true;
