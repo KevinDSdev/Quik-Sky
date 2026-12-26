@@ -1,0 +1,130 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 23ea8769a48e1e84caa4df16aa45797f, type: 3}
+  m_Name: DefaultEarthProfile
+  m_EditorClassIdentifier: PhysicalAtmosphere.Runtime::PhysicalAtmosphere.PhysicalAtmosphereProfile
+  solarIrradiance: 28
+  sunTint: {r: 1, g: 0.985, b: 0.96, a: 1}
+  sunAngularDiameter: 0.533
+  sunDiscIntensity: 18
+  sunLimbDarkening: 0.78
+  rayleighDensity: 1
+  rayleighTint: {r: 1, g: 1, b: 1, a: 1}
+  rayleighScaleHeightKm: 8
+  mieDensity: 1
+  mieTint: {r: 1, g: 0.98, b: 0.95, a: 1}
+  mieAbsorptionScale: 1
+  mieScaleHeightKm: 1.2
+  mieAnisotropy: 0.8
+  mieBackscatterAnisotropy: -0.15
+  mieBackscatterBlend: 0.16
+  ozoneDensity: 1.8
+  ozoneTint: {r: 1, g: 1, b: 1, a: 1}
+  ozoneCenterAltitudeKm: 25
+  ozoneHalfWidthKm: 15
+  planetRadiusKm: 6360
+  atmosphereHeightKm: 100
+  baseAltitudeKm: 0.2
+  worldMetersToKm: 1
+  multiScatteringStrength: 1.4
+  groundAlbedo: {r: 0.24, g: 0.26, b: 0.29, a: 1}
+  groundHazeStrength: 1
+  enableAerialPerspective: 1
+  aerialDistanceScale: 3.5
+  aerialStartDistanceMeters: 0
+  aerialMaxOpacity: 1
+  aerialMieBoost: 1
+  aerialHeightFalloffBoost: 1
+  aerialRaymarchSteps: 18
+  fogMode: 1
+  mistDensity: 0.01
+  mistAlbedo: {r: 0.95, g: 0.97, b: 1, a: 1}
+  mistBaseHeight: 0
+  mistHeightFalloff: 18
+  mistMaxDistance: 600
+  mistStartDistance: 0
+  mistAnisotropy: 0.78
+  mistSunScatterIntensity: 2.2
+  mistAmbientIntensity: 1.2
+  mistShadowStrength: 0.95
+  mistNoiseStrength: 0.55
+  mistNoiseScale: 0.015
+  mistWindSpeed: {x: 1.5, y: 0.15, z: 0.6}
+  mistRaymarchSteps: 16
+  mistHalfResolution: 0
+  cloudMode: 1
+  cloudShadowInMist: 0.7
+  cloudLayers:
+  - name: Stratocumulus (Layered Banks)
+    enabled: 1
+    shapeType: 1
+    altitudeKm: 4.2
+    coverage: 0.38
+    density: 0.95
+    softness: 0.48
+    thicknessKm: 1.3
+    scale: 0.95
+    detailStrength: 0.68
+    stretch: 1.45
+    windDirectionDeg: 32
+    windSpeedKmPerSec: 0.026
+    seedOffset: {x: 5.3, y: -3.1}
+    sunLightIntensity: 1.35
+    ambientIntensity: 1
+    silverLining: 1.25
+    translucency: 1.1
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    castMistShadows: 1
+  - name: Cirrus (High Feathery Wisps)
+    enabled: 1
+    shapeType: 4
+    altitudeKm: 10.5
+    coverage: 0.4
+    density: 0.55
+    softness: 0.65
+    thicknessKm: 0.45
+    scale: 0.85
+    detailStrength: 0.6
+    stretch: 1.85
+    windDirectionDeg: 60
+    windSpeedKmPerSec: 0.045
+    seedOffset: {x: 32.9, y: -4.4999995}
+    sunLightIntensity: 1.35
+    ambientIntensity: 0.95
+    silverLining: 1.1
+    translucency: 1.35
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    castMistShadows: 0
+  enableStars: 1
+  starIntensity: 1.9
+  starDensity: 1
+  starTwinkleStrength: 0.65
+  milkyWayIntensity: 1.5
+  milkyWayTilt: 62
+  celestialRotation: 0
+  enableMoon: 1
+  moonControlMode: 1
+  moonElevation: 22
+  moonAzimuth: 225
+  moonAngularDiameter: 1.8
+  moonDiscIntensity: 4.2
+  moonScatterIntensity: 0.55
+  moonEarthshine: 0.35
+  moonTint: {r: 0.86, g: 0.91, b: 1, a: 1}
+  moonLightBaseIntensity: 0.38
+  skyExposure: 2.1
+  raymarchSteps: 16
+  useSkyViewLUT: 0
+  nightAirglowColor: {r: 0.004, g: 0.008, b: 0.018, a: 1}
+  sunLightBaseIntensity: 3.8
+  minSunElevationForLight: -1.5
+  ambientIntensityMultiplier: 1

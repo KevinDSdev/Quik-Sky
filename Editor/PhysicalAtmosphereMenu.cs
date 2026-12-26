@@ -1,0 +1,424 @@
+using System;
+using System.IO;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+
+namespace PhysicalAtmosphere.Editor
+{
+    public static class PhysicalAtmosphereMenu
+    {
+        private const string RootFolder = "Assets/PhysicalAtmosphere";
+        private const string MaterialsFolder = RootFolder + "/Materials";
+        private const string ProfilesFolder = RootFolder + "/Profiles";
+        private const string DefaultMaterialPath = MaterialsFolder + "/PhysicalAtmosphereSkybox.mat";
+        private const string DefaultProfilePath = ProfilesFolder + "/DefaultEarthProfile.asset";
+        private const string DefaultVolumeProfilePath = ProfilesFolder + "/PhysicalAtmosphere_AgX_Volume.asset";
+
+        [MenuItem("Tools/Physical Atmosphere/Quick Setup in Current Scene", priority = 1)]
+        [MenuItem("GameObject/Light/Physical Atmosphere", priority = 10)]
+        public static void QuickSetupInScene()
+        {
+            EnsureFolder(MaterialsFolder);
+            EnsureFolder(ProfilesFolder);
+
+            // 1. Find or create Controller in active scene
+            PhysicalAtmosphereController ctrl = UnityEngine.Object.FindAnyObjectByType<PhysicalAtmosphereController>();
+            if (ctrl == null)
+            {
+                var go = new GameObject("Physical Atmosphere");
+                Undo.RegisterCreatedObjectUndo(go, "Create Physical Atmosphere");
+                ctrl = go.AddComponent<PhysicalAtmosphereController>();
+            }
+
+            // 2. Wire up resources (Compute shader, Skybox material, Profile, Sun light)
+            EnsureResourcesOnController(ctrl);
+
+            // 3. Ensure AgX Tonemapping + subtle Bloom Global Volume so HDR skies render naturally
+            EnsureAgXPostProcessVolume();
+
+            // 4. Configure URP Screen Space Reflections (reflectSky = true) and disable legacy Unity flat fog
+            ConfigureSSRForAtmosphere();
+            RenderSettings.fog = false;
+
+            // 5. Add URP Renderer Feature to active renderer asset if not already present
+            AddRendererFeatureToActiveURP();
+
+            // 6. Force immediate LUT generation, GGX reflection cubemap, & scene sync
+            ctrl.MarkAllDirty();
+            ctrl.UpdateAtmosphere(forceImmediate: true);
+
+            Selection.activeGameObject = ctrl.gameObject;
+            EditorUtility.SetDirty(ctrl);
+            SceneView.RepaintAll();
+
+            Debug.Log("[Physical Atmosphere] Quick Setup complete! Try the preset buttons in the Physical Atmosphere Inspector.");
+        }
+
+        [MenuItem("Tools/Physical Atmosphere/Create All Preset Profile Assets", priority = 20)]
+        public static void CreateAllPresetProfiles()
+        {
+            EnsureFolder(ProfilesFolder);
+
+            foreach (AtmospherePreset preset in Enum.GetValues(typeof(AtmospherePreset)))
+            {
+                string path = $"{ProfilesFolder}/Preset_{preset}.asset";
+                var existing = AssetDatabase.LoadAssetAtPath<PhysicalAtmosphereProfile>(path);
+                if (existing == null)
+                {
+                    existing = ScriptableObject.CreateInstance<PhysicalAtmosphereProfile>();
+                    existing.ApplyPreset(preset, out _, out _);
+                    AssetDatabase.CreateAsset(existing, path);
+                }
+                else
+                {
+                    existing.ApplyPreset(preset, out _, out _);
+                    EditorUtility.SetDirty(existing);
+                }
+            }
+
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+            Debug.Log($"[Physical Atmosphere] Created/updated preset profiles in {ProfilesFolder}.");
+        }
+
+        [MenuItem("Tools/Physical Atmosphere/Configure Scene SSR for Atmosphere", priority = 25)]
+        public static void ConfigureSSRForAtmosphere()
+        {
+            Volume[] volumes = UnityEngine.Object.FindObjectsByType<Volume>();
+            int updatedCount = 0;
+
+            foreach (var vol in volumes)
+            {
+                if (vol == null || !vol.isGlobal || vol.sharedProfile == null)
+                    continue;
+
+                if (vol.sharedProfile.TryGet<ScreenSpaceReflectionVolumeSettings>(out var ssr))
+                {
+                    Undo.RecordObject(ssr, "Enable SSR Reflect Sky");
+                    ssr.active = true;
+                    if (!ssr.mode.overrideState || ssr.mode.value == ScreenSpaceReflectionVolumeSettings.ReflectionMode.Disabled)
+                    {
+                        ssr.mode.overrideState = true;
+                        ssr.mode.value = ScreenSpaceReflectionVolumeSettings.ReflectionMode.OpaquesAndTransparents;
+                    }
+                    ssr.reflectSky.overrideState = true;
+                    ssr.reflectSky.value = true;
+
+                    EditorUtility.SetDirty(ssr);
+                    EditorUtility.SetDirty(vol.sharedProfile);
+                    updatedCount++;
+                }
+            }
+
+            if (updatedCount == 0)
+            {
+                // Add SSR override to our default AgX Volume Profile if present (or create it)
+                EnsureAgXPostProcessVolume();
+                var volProfile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(DefaultVolumeProfilePath);
+                if (volProfile != null)
+                {
+                    if (!volProfile.TryGet<ScreenSpaceReflectionVolumeSettings>(out var ssr))
+                        ssr = volProfile.Add<ScreenSpaceReflectionVolumeSettings>(overrides: true);
+
+                    ssr.active = true;
+                    ssr.mode.overrideState = true;
+                    ssr.mode.value = ScreenSpaceReflectionVolumeSettings.ReflectionMode.OpaquesAndTransparents;
+                    ssr.reflectSky.overrideState = true;
+                    ssr.reflectSky.value = true;
+                    ssr.resolution.overrideState = true;
+                    ssr.resolution.value = ScreenSpaceReflectionVolumeSettings.Resolution.Full;
+                    ssr.marchingMethod.overrideState = true;
+                    ssr.marchingMethod.value = ScreenSpaceReflectionVolumeSettings.MarchingMethod.Hierarchical;
+                    ssr.upscalingMethod.overrideState = true;
+                    ssr.upscalingMethod.value = ScreenSpaceReflectionVolumeSettings.UpscalingMethod.Bilateral;
+                    ssr.roughnessFilter.overrideState = true;
+                    ssr.roughnessFilter.value = ScreenSpaceReflectionVolumeSettings.RoughReflectionsQuality.GaussianBlur;
+
+                    EditorUtility.SetDirty(ssr);
+                    EditorUtility.SetDirty(volProfile);
+                    updatedCount++;
+                }
+            }
+
+            AssetDatabase.SaveAssets();
+            SceneView.RepaintAll();
+            Debug.Log($"[Physical Atmosphere] Configured URP Screen Space Reflections (reflectSky = true) on {updatedCount} Volume profile(s).");
+        }
+
+        [MenuItem("Tools/Physical Atmosphere/Convert Baked Reflection Probes to Realtime", priority = 26)]
+        public static void ConvertBakedProbesToRealtime()
+        {
+            ReflectionProbe[] probes = UnityEngine.Object.FindObjectsByType<ReflectionProbe>();
+            int converted = 0;
+
+            foreach (var probe in probes)
+            {
+                if (probe == null || !probe.enabled)
+                    continue;
+
+                if (probe.mode == ReflectionProbeMode.Baked)
+                {
+                    Undo.RecordObject(probe, "Convert Reflection Probe to Realtime");
+                    probe.mode = ReflectionProbeMode.Realtime;
+                    probe.refreshMode = ReflectionProbeRefreshMode.ViaScripting;
+                    probe.timeSlicingMode = ReflectionProbeTimeSlicingMode.NoTimeSlicing;
+                    probe.clearFlags = ReflectionProbeClearFlags.Skybox;
+                    probe.RenderProbe();
+                    EditorUtility.SetDirty(probe);
+                    converted++;
+                }
+            }
+
+            if (PhysicalAtmosphereController.Active != null)
+            {
+                PhysicalAtmosphereController.Active.MarkAllDirty();
+                PhysicalAtmosphereController.Active.UpdateAtmosphere(forceImmediate: true);
+            }
+
+            SceneView.RepaintAll();
+            Debug.Log(converted > 0
+                ? $"[Physical Atmosphere] Converted {converted} baked ReflectionProbe(s) to Realtime (ViaScripting) and synced with the live atmosphere."
+                : "[Physical Atmosphere] No enabled Baked ReflectionProbes found in the scene.");
+        }
+
+        public static void DisableBakedProbesInScene()
+        {
+            ReflectionProbe[] probes = UnityEngine.Object.FindObjectsByType<ReflectionProbe>();
+            int disabled = 0;
+            foreach (var probe in probes)
+            {
+                if (probe != null && probe.enabled && probe.mode == ReflectionProbeMode.Baked)
+                {
+                    Undo.RecordObject(probe, "Disable Stale Baked ReflectionProbe");
+                    probe.enabled = false;
+                    EditorUtility.SetDirty(probe);
+                    disabled++;
+                }
+            }
+
+            SceneView.RepaintAll();
+            Debug.Log($"[Physical Atmosphere] Disabled {disabled} stale Baked ReflectionProbe(s). Surfaces now fall back directly to the live GGX Physical Atmosphere cubemap.");
+        }
+
+        [MenuItem("Tools/Physical Atmosphere/Add Renderer Feature to Active URP Renderer", priority = 30)]
+        public static void AddRendererFeatureToActiveURP()
+        {
+            var urpAsset = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+            if (urpAsset == null)
+            {
+                Debug.LogWarning("[Physical Atmosphere] Active Render Pipeline is not URP. Assign PC_RPAsset in Graphics/Quality Settings.");
+                return;
+            }
+
+            // Access m_RendererDataList via SerializedObject so we work reliably across URP versions
+            var rpSO = new SerializedObject(urpAsset);
+            var rendererListProp = rpSO.FindProperty("m_RendererDataList");
+            if (rendererListProp == null || rendererListProp.arraySize == 0)
+                return;
+
+            int addedCount = 0;
+            for (int i = 0; i < rendererListProp.arraySize; i++)
+            {
+                var rendererData = rendererListProp.GetArrayElementAtIndex(i).objectReferenceValue as ScriptableRendererData;
+                if (rendererData == null)
+                    continue;
+
+                bool alreadyHasFeature = false;
+                foreach (var feature in rendererData.rendererFeatures)
+                {
+                    if (feature is PhysicalAtmosphereRendererFeature)
+                    {
+                        alreadyHasFeature = true;
+                        break;
+                    }
+                }
+
+                if (alreadyHasFeature)
+                    continue;
+
+                var newFeature = ScriptableObject.CreateInstance<PhysicalAtmosphereRendererFeature>();
+                newFeature.name = "PhysicalAtmosphereRendererFeature";
+                newFeature.hideFlags |= HideFlags.HideInHierarchy;
+
+                var featureSO = new SerializedObject(newFeature);
+                var aerialShaderProp = featureSO.FindProperty("aerialPerspectiveShader");
+                if (aerialShaderProp != null)
+                {
+                    aerialShaderProp.objectReferenceValue = Shader.Find("PhysicalAtmosphere/AerialPerspective");
+                    featureSO.ApplyModifiedPropertiesWithoutUndo();
+                }
+
+                AssetDatabase.AddObjectToAsset(newFeature, rendererData);
+                AssetDatabase.TryGetGUIDAndLocalFileIdentifier(newFeature, out _, out long localId);
+
+                var rdSO = new SerializedObject(rendererData);
+                rdSO.Update();
+                var featuresProp = rdSO.FindProperty("m_RendererFeatures");
+                var mapProp = rdSO.FindProperty("m_RendererFeatureMap");
+
+                featuresProp.arraySize++;
+                featuresProp.GetArrayElementAtIndex(featuresProp.arraySize - 1).objectReferenceValue = newFeature;
+
+                if (mapProp != null && mapProp.isArray)
+                {
+                    mapProp.arraySize++;
+                    mapProp.GetArrayElementAtIndex(mapProp.arraySize - 1).longValue = localId;
+                }
+
+                rdSO.ApplyModifiedProperties();
+                rendererData.SetDirty();
+                EditorUtility.SetDirty(rendererData);
+                addedCount++;
+            }
+
+            if (addedCount > 0)
+            {
+                AssetDatabase.SaveAssets();
+                Debug.Log($"[Physical Atmosphere] Added PhysicalAtmosphereRendererFeature to {addedCount} URP Renderer asset(s).");
+            }
+            else
+            {
+                Debug.Log("[Physical Atmosphere] PhysicalAtmosphereRendererFeature is already present on the active URP Renderer(s).");
+            }
+        }
+
+        public static void EnsureResourcesOnController(PhysicalAtmosphereController ctrl)
+        {
+            EnsureFolder(MaterialsFolder);
+            EnsureFolder(ProfilesFolder);
+
+            // Compute Shader
+            if (ctrl.lutComputeShader == null)
+            {
+                string[] guids = AssetDatabase.FindAssets("AtmosphereLUTs t:ComputeShader");
+                if (guids.Length > 0)
+                {
+                    string path = AssetDatabase.GUIDToAssetPath(guids[0]);
+                    ctrl.lutComputeShader = AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
+                }
+            }
+
+            // Skybox Material
+            if (ctrl.skyboxMaterial == null)
+            {
+                var mat = AssetDatabase.LoadAssetAtPath<Material>(DefaultMaterialPath);
+                if (mat == null)
+                {
+                    Shader skyShader = Shader.Find("PhysicalAtmosphere/Skybox");
+                    if (skyShader != null)
+                    {
+                        mat = new Material(skyShader) { name = "PhysicalAtmosphereSkybox" };
+                        AssetDatabase.CreateAsset(mat, DefaultMaterialPath);
+                    }
+                    else
+                    {
+                        Debug.LogError("[Physical Atmosphere] Could not find shader 'PhysicalAtmosphere/Skybox'. Check Console for shader compile errors.");
+                    }
+                }
+                ctrl.skyboxMaterial = mat;
+            }
+
+            // Atmosphere Profile
+            if (ctrl.profile == null)
+            {
+                var prof = AssetDatabase.LoadAssetAtPath<PhysicalAtmosphereProfile>(DefaultProfilePath);
+                if (prof == null)
+                {
+                    prof = ScriptableObject.CreateInstance<PhysicalAtmosphereProfile>();
+                    prof.ApplyPreset(AtmospherePreset.EarthClearMidday, out float el, out float az);
+                    ctrl.sunElevation = el;
+                    ctrl.sunAzimuth = az;
+                    AssetDatabase.CreateAsset(prof, DefaultProfilePath);
+                }
+                ctrl.profile = prof;
+            }
+
+            // Directional Sun Light
+            if (ctrl.sunLight == null)
+            {
+                Light[] lights = UnityEngine.Object.FindObjectsByType<Light>();
+                foreach (var l in lights)
+                {
+                    if (l.type == LightType.Directional)
+                    {
+                        ctrl.sunLight = l;
+                        break;
+                    }
+                }
+
+                if (ctrl.sunLight == null)
+                {
+                    var lightGo = new GameObject("Sun Light (Physical Atmosphere)");
+                    Undo.RegisterCreatedObjectUndo(lightGo, "Create Sun Light");
+                    var dirLight = lightGo.AddComponent<Light>();
+                    dirLight.type = LightType.Directional;
+                    dirLight.shadows = LightShadows.Soft;
+                    ctrl.sunLight = dirLight;
+                }
+            }
+
+            AssetDatabase.SaveAssets();
+            EditorUtility.SetDirty(ctrl);
+        }
+
+        private static void EnsureAgXPostProcessVolume()
+        {
+            // Look for an existing global volume that already overrides Tonemapping
+            Volume[] volumes = UnityEngine.Object.FindObjectsByType<Volume>();
+            foreach (var v in volumes)
+            {
+                if (v.isGlobal && v.sharedProfile != null && v.sharedProfile.TryGet<Tonemapping>(out var tm) && tm.active && tm.mode.overrideState)
+                {
+                    // Respect user's existing global tonemapping setup
+                    return;
+                }
+            }
+
+            var volProfile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(DefaultVolumeProfilePath);
+            if (volProfile == null)
+            {
+                volProfile = ScriptableObject.CreateInstance<VolumeProfile>();
+
+                var tonemapping = volProfile.Add<Tonemapping>(overrides: true);
+                tonemapping.mode.overrideState = true;
+                tonemapping.mode.value = TonemappingMode.AgX;
+
+                var bloom = volProfile.Add<Bloom>(overrides: true);
+                bloom.threshold.overrideState = true;
+                bloom.threshold.value = 1.25f;
+                bloom.intensity.overrideState = true;
+                bloom.intensity.value = 0.22f;
+                bloom.scatter.overrideState = true;
+                bloom.scatter.value = 0.72f;
+
+                AssetDatabase.CreateAsset(volProfile, DefaultVolumeProfilePath);
+                AssetDatabase.SaveAssets();
+            }
+
+            var volGo = new GameObject("Atmosphere Post-Process Volume (AgX)");
+            Undo.RegisterCreatedObjectUndo(volGo, "Create AgX Volume");
+            var vol = volGo.AddComponent<Volume>();
+            vol.isGlobal = true;
+            vol.priority = 10;
+            vol.sharedProfile = volProfile;
+        }
+
+        private static void EnsureFolder(string assetFolderPath)
+        {
+            if (AssetDatabase.IsValidFolder(assetFolderPath))
+                return;
+
+            string[] parts = assetFolderPath.Split('/');
+            string current = parts[0];
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string next = current + "/" + parts[i];
+                if (!AssetDatabase.IsValidFolder(next))
+                    AssetDatabase.CreateFolder(current, parts[i]);
+                current = next;
+            }
+        }
+    }
+}
