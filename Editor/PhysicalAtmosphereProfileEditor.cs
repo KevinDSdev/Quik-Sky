@@ -8,6 +8,11 @@ namespace PhysicalAtmosphere.Editor
     {
         private const string PrefPrefix = "PA_ProfileFoldout_";
 
+        /// <summary>
+        /// Set to false when embedded inside PhysicalAtmosphereControllerEditor (which already draws presets at the top).
+        /// </summary>
+        public bool ShowPresetButtons { get; set; } = true;
+
         private static bool GetFoldout(string key, bool defaultOpen) => SessionState.GetBool(PrefPrefix + key, defaultOpen);
         private static void SetFoldout(string key, bool value) => SessionState.SetBool(PrefPrefix + key, value);
 
@@ -16,28 +21,31 @@ namespace PhysicalAtmosphere.Editor
             var profile = (PhysicalAtmosphereProfile)target;
             serializedObject.Update();
 
-            // Preset Library Grid (10 built-in presets)
-            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            EditorGUILayout.LabelField("Load Atmosphere Preset", EditorStyles.boldLabel);
+            // Preset Library Grid (10 built-in presets; hidden when embedded under Controller's top preset bar)
+            if (ShowPresetButtons)
+            {
+                EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+                EditorGUILayout.LabelField("Load Atmosphere Preset", EditorStyles.boldLabel);
 
-            EditorGUILayout.BeginHorizontal();
-            DrawPresetButton(profile, "Clear Midday", AtmospherePreset.EarthClearMidday);
-            DrawPresetButton(profile, "Pastel Twilight", AtmospherePreset.PastelTwilight);
-            DrawPresetButton(profile, "Alpine Gold", AtmospherePreset.AlpineGoldenBreakthrough);
-            DrawPresetButton(profile, "Dusty Amber", AtmospherePreset.DustyAmberHaze);
-            DrawPresetButton(profile, "Golden Hour", AtmospherePreset.GoldenHour);
-            EditorGUILayout.EndHorizontal();
+                EditorGUILayout.BeginHorizontal();
+                DrawPresetButton(profile, "Clear Midday", AtmospherePreset.EarthClearMidday);
+                DrawPresetButton(profile, "Pastel Twilight", AtmospherePreset.PastelTwilight);
+                DrawPresetButton(profile, "Alpine Gold", AtmospherePreset.AlpineGoldenBreakthrough);
+                DrawPresetButton(profile, "Dusty Amber", AtmospherePreset.DustyAmberHaze);
+                DrawPresetButton(profile, "Golden Hour", AtmospherePreset.GoldenHour);
+                EditorGUILayout.EndHorizontal();
 
-            EditorGUILayout.BeginHorizontal();
-            DrawPresetButton(profile, "Arctic Dawn", AtmospherePreset.ArcticDawn);
-            DrawPresetButton(profile, "Overcast Storm", AtmospherePreset.OvercastStorm);
-            DrawPresetButton(profile, "Blue Hour", AtmospherePreset.AstronomicalTwilight);
-            DrawPresetButton(profile, "Starlit Night", AtmospherePreset.StarlitMoonlight);
-            DrawPresetButton(profile, "Mars", AtmospherePreset.MartianDust);
-            EditorGUILayout.EndHorizontal();
+                EditorGUILayout.BeginHorizontal();
+                DrawPresetButton(profile, "Arctic Dawn", AtmospherePreset.ArcticDawn);
+                DrawPresetButton(profile, "Overcast Storm", AtmospherePreset.OvercastStorm);
+                DrawPresetButton(profile, "Blue Hour", AtmospherePreset.AstronomicalTwilight);
+                DrawPresetButton(profile, "Starlit Night", AtmospherePreset.StarlitMoonlight);
+                DrawPresetButton(profile, "Mars", AtmospherePreset.MartianDust);
+                EditorGUILayout.EndHorizontal();
 
-            EditorGUILayout.EndVertical();
-            EditorGUILayout.Space(4);
+                EditorGUILayout.EndVertical();
+                EditorGUILayout.Space(4);
+            }
 
             EditorGUI.BeginChangeCheck();
 

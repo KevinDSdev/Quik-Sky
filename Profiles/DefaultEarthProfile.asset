@@ -62,20 +62,20 @@ MonoBehaviour:
   mistRaymarchSteps: 16
   mistHalfResolution: 0
   cloudMode: 3
-  volumetricCloudQuality: 1
+  volumetricCloudQuality: 2
   volumetricCloudSteps: 56
   volumetricCloudSunSteps: 6
   volumetricCloudDetailErosion: 1
   volumetricCloudResolution: 1
-  cloudShadowInMist: 0.86
+  cloudShadowInMist: 0.7
   cloudLayers:
   - name: Cumulus (Towering 3D)
     enabled: 1
     renderMode: 1
     shapeType: 0
     altitudeKm: 1.8
-    coverage: 0.48
-    density: 1.25
+    coverage: 0.2
+    density: 0.95
     softness: 0.3
     thicknessKm: 2.8
     scale: 1
@@ -95,8 +95,8 @@ MonoBehaviour:
     renderMode: 0
     shapeType: 4
     altitudeKm: 10.5
-    coverage: 0.42
-    density: 0.55
+    coverage: 0.34
+    density: 0.4
     softness: 0.65
     thicknessKm: 0.45
     scale: 0.85
@@ -104,7 +104,7 @@ MonoBehaviour:
     stretch: 1.85
     windDirectionDeg: 60
     windSpeedKmPerSec: 0.045
-    seedOffset: {x: 32.9, y: -4.5}
+    seedOffset: {x: 32.9, y: -4.4999995}
     sunLightIntensity: 1.35
     ambientIntensity: 0.95
     silverLining: 1.1
@@ -130,7 +130,7 @@ MonoBehaviour:
   moonLightBaseIntensity: 0.38
   skyExposure: 1.35
   raymarchSteps: 16
-  useSkyViewLUT: 0
+  useSkyViewLUT: 1
   nightAirglowColor: {r: 0.0025, g: 0.0045, b: 0.0095, a: 1}
   sunLightBaseIntensity: 3.8
   minSunElevationForLight: -1.5
