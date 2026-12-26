@@ -113,6 +113,8 @@ Shader "PhysicalAtmosphere/AerialPerspective"
 
             Texture2D<float4> _PATransmittanceLUT;
             Texture2D<float4> _PAMultiScatteringLUT;
+            Texture3D<float4> _PAAerialFroxelLUT;
+            float4 _PA_AerialFroxelParams; // x: maxDistMeters, y: froxelEnabled (0/1)
             TEXTURE2D_X(_PAVolumetricMistTex);
             float4 _PAVolumetricMistTex_TexelSize;
             TEXTURE2D_X(_PAVolumetricCloudsTex);
@@ -216,33 +218,50 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                     viewDir = camToWorld / max(1e-5, distMeters);
                     rayComputed = true;
 
-                    float startDistanceMeters = max(0.0, _PA_AerialParams.y);
-                    float effectiveDistMeters = distMeters - startDistanceMeters;
+                    float maxOpacity = saturate(_PA_AerialParams.z);
 
-                    if (effectiveDistMeters > 1e-3)
+                    if (_PA_AerialFroxelParams.y >= 0.5)
                     {
-                        PAAtmosphereParams p = GetAtmosphereParams();
-                        int steps = clamp((int)round(_PA_AerialParams2.y), 6, 32);
-                        float jitter = PA_InterleavedGradientNoise(input.positionCS.xy);
+                        if (distMeters > max(0.0, _PA_AerialParams.y))
+                        {
+                            // [3.1] 32x32x32 Froxel Aerial Perspective LUT: ONE hardware trilinear 3D lookup!
+                            float froxelMaxDist = max(100.0, _PA_AerialFroxelParams.x);
+                            float sliceU = sqrt(saturate(distMeters / froxelMaxDist));
+                            float4 ap = _PAAerialFroxelLUT.SampleLevel(sampler_LinearClamp, float3(screenUV, sliceU), 0);
 
-                        PAScatteringResult scat = IntegrateAerialPerspective(
-                            camPos,
-                            worldPos,
-                            viewDir,
-                            effectiveDistMeters,
-                            p,
-                            _PATransmittanceLUT,
-                            _PAMultiScatteringLUT,
-                            sampler_LinearClamp,
-                            steps,
-                            jitter
-                        );
+                            float finalTrans = lerp(1.0, saturate(ap.a), maxOpacity);
+                            color = color * finalTrans + ap.rgb * maxOpacity;
+                        }
+                    }
+                    else
+                    {
+                        float startDistanceMeters = max(0.0, _PA_AerialParams.y);
+                        float effectiveDistMeters = distMeters - startDistanceMeters;
 
-                        float maxOpacity = saturate(_PA_AerialParams.z);
-                        float3 finalTrans = lerp(float3(1.0, 1.0, 1.0), scat.transmittance, maxOpacity);
-                        float3 finalInScatter = scat.luminance * p.skyExposure * maxOpacity;
+                        if (effectiveDistMeters > 1e-3)
+                        {
+                            PAAtmosphereParams p = GetAtmosphereParams();
+                            int steps = clamp((int)round(_PA_AerialParams2.y), 6, 32);
+                            float jitter = PA_InterleavedGradientNoise(input.positionCS.xy);
 
-                        color = color * finalTrans + finalInScatter;
+                            PAScatteringResult scat = IntegrateAerialPerspective(
+                                camPos,
+                                worldPos,
+                                viewDir,
+                                effectiveDistMeters,
+                                p,
+                                _PATransmittanceLUT,
+                                _PAMultiScatteringLUT,
+                                sampler_LinearClamp,
+                                steps,
+                                jitter
+                            );
+
+                            float3 finalTrans = lerp(float3(1.0, 1.0, 1.0), scat.transmittance, maxOpacity);
+                            float3 finalInScatter = scat.luminance * p.skyExposure * maxOpacity;
+
+                            color = color * finalTrans + finalInScatter;
+                        }
                     }
                 }
 

@@ -264,6 +264,7 @@ float SampleVolumetricCloudDensity3D_Cached(
         return 0.0;
 
     // 2. TRUE 3D HIGH-FREQUENCY WORLEY EROSION (_PACloudErosion3D, 32^3)
+    //    [3.3] Single 3D fetch (removes 2nd dependent curl texture stall!) using cached weather warp for organic flow
     if (doDetailErosion && detailStrength > 0.001)
     {
         float2 rotErosionXZ = mul(PA_LAYER_ROT, warpedXZ);
@@ -273,9 +274,6 @@ float SampleVolumetricCloudDensity3D_Cached(
             rotErosionXZ.y * (shapeFreq * 4.25)
         );
         float4 erosionTex = _PACloudErosion3D.SampleLevel(sampler_LinearRepeat, erosionUVW, 0);
-
-        float3 curlShift = (erosionTex.aaa - 0.5) * 0.10;
-        erosionTex = _PACloudErosion3D.SampleLevel(sampler_LinearRepeat, erosionUVW + curlShift, 0);
 
         float highFreqFBM = erosionTex.r * 0.625 + erosionTex.g * 0.250 + erosionTex.b * 0.125;
         float highFreqMod = lerp(highFreqFBM, 1.0 - highFreqFBM, saturate(h * 2.4));
@@ -610,7 +608,8 @@ PACloudResult EvaluateVolumetricClouds3D(
                     if (sunH >= 1.0 || sunH <= 0.0)
                         break;
 
-                    bool sunDetail = doStepDetail && (ls < 2);
+                    // [3.4] Detail erosion on tap #0 only for High/Ultra (sunSteps >= 6); skipped on Low/Medium!
+                    bool sunDetail = doStepDetail && (ls == 0) && (sunSteps >= 6);
                     float sd;
                     if (ls < 4)
                     {
@@ -669,21 +668,29 @@ PACloudResult EvaluateVolumetricClouds3D(
 
                 // ------------------------------------------------------------
                 // Local Upward Sky Ambient Occlusion + Subtle Ground Bounce!
-                // [2.3] Directly above the exact same XZ -> reuses wCache with ZERO extra 2D weather fetches!
+                // [3.5] High/Ultra (sunSteps >= 6): upward 3D AO probe reusing wCache;
+                //       Low/Medium: fast zero-tap height-density AO approximation!
                 // ------------------------------------------------------------
-                float ambProbeH = saturate(h + 0.16);
-                float ambProbeDens = 0.0;
-                if (ambProbeH < 0.99)
+                float ambVis;
+                if (sunSteps >= 6)
                 {
-                    float2 ambStretchedXZ = primaryStretchedXZ + float2(0.28, 0.06) * (0.16 * thicknessKm);
-                    ambProbeDens = SampleVolumetricCloudDensity3D_Cached(
-                        worldSampleKm + float3(0.0, thicknessKm * 0.16, 0.0),
-                        ambStretchedXZ, altitudeKm, ambProbeH, shapeType,
-                        softness, macroScale, detailStrength, wCache, false
-                    );
+                    float ambProbeH = saturate(h + 0.16);
+                    float ambProbeDens = 0.0;
+                    if (ambProbeH < 0.99)
+                    {
+                        float2 ambStretchedXZ = primaryStretchedXZ + float2(0.28, 0.06) * (0.16 * thicknessKm);
+                        ambProbeDens = SampleVolumetricCloudDensity3D_Cached(
+                            worldSampleKm + float3(0.0, thicknessKm * 0.16, 0.0),
+                            ambStretchedXZ, altitudeKm, ambProbeH, shapeType,
+                            softness, macroScale, detailStrength, wCache, false
+                        );
+                    }
+                    ambVis = exp(-ambProbeDens * densityScale * 2.4);
                 }
-
-                float ambVis = exp(-ambProbeDens * densityScale * 2.4);
+                else
+                {
+                    ambVis = exp(-dens * densityScale * 1.35 * (1.0 - h));
+                }
                 float heightAO = lerp(0.24, 1.05, pow(h, 0.55));
                 float3 ambientLit = skyTopColor * (heightAO * lerp(0.45, 1.0, ambVis))
                                   + groundBounce * lerp(1.0, 0.15, h);

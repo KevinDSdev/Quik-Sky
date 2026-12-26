@@ -19,24 +19,20 @@ float4 _PA_MoonParams;        // x: enableMoon, y: moonDiscIntensity, z: moonSca
 float4 _PA_MoonColor;         // xyz: linear moon tint, w: phaseIllumination (0..1, computed on CPU for mist/clouds)
 #endif
 
-// ============================================================================
-// 3D Hash Helpers for Uniform Pole-Free Spherical Starfield
-// ============================================================================
-float3 PA_StarHash33(float3 p3)
+// [3.7] One-time baked 2048x2048 pole-free Octahedral Starfield & Milky Way map
+Texture2D<float4> _PAStarMapTex;
+
+float2 PA_OctSignNotZero(float2 v)
 {
-    p3 = frac(p3 * float3(0.1031, 0.1030, 0.0973));
-    p3 += dot(p3, p3.yxz + 33.33);
-    return frac((p3.xxy + p3.yxx) * p3.zyx);
+    return float2((v.x >= 0.0) ? 1.0 : -1.0, (v.y >= 0.0) ? 1.0 : -1.0);
 }
 
-// Physically-inspired blackbody star color from spectral parameter t in [0, 1]
-// 0.0 = cool red-orange K/M giant, 0.5 = solar white G/F, 1.0 = hot blue-white O/B
-float3 PA_StarBlackbodyColor(float t)
+float2 PA_DirToOctUV(float3 n)
 {
-    float3 warm = float3(1.00, 0.62, 0.36);
-    float3 neut = float3(1.00, 0.96, 0.90);
-    float3 cool = float3(0.68, 0.82, 1.00);
-    return (t < 0.5) ? lerp(warm, neut, t * 2.0) : lerp(neut, cool, (t - 0.5) * 2.0);
+    float2 p = n.xz / max(1e-6, abs(n.x) + abs(n.y) + abs(n.z));
+    if (n.y < 0.0)
+        p = (1.0 - abs(p.yx)) * PA_OctSignNotZero(p);
+    return p * 0.5 + 0.5;
 }
 
 float3 PA_RotateAroundAxis(float3 v, float3 axis, float angle)
@@ -46,41 +42,8 @@ float3 PA_RotateAroundAxis(float3 v, float3 axis, float angle)
     return v * c + cross(axis, v) * s + axis * dot(axis, v) * (1.0 - c);
 }
 
-// Evaluates one tier of sharp pinpoint stars on a 3D unit-sphere grid
-float3 EvaluateStarLayer(float3 starDir, float gridScale, float densityThreshold, float sizeSharpness, float twinklePhase, float twinkleAmt)
-{
-    float3 p = starDir * gridScale;
-    float3 cell = floor(p);
-    float3 f = frac(p) - 0.5;
-
-    float3 rnd = PA_StarHash33(cell);
-    // Only populate a sparse fraction of cells
-    if (rnd.x < densityThreshold)
-        return float3(0.0, 0.0, 0.0);
-
-    // Random sub-cell offset keeps stars organic and prevents grid alignment
-    float3 starOffset = (rnd - 0.5) * 0.68;
-    float3 diff = f - starOffset;
-    float distSq = dot(diff, diff);
-
-    // Sharp Gaussian stellar PSF core
-    float core = exp(-distSq * sizeSharpness);
-    if (core < 0.002)
-        return float3(0.0, 0.0, 0.0);
-
-    // Power-law stellar magnitude distribution (few blazing bright stars, many delicate faint ones)
-    float magRand = saturate((rnd.x - densityThreshold) / max(1e-4, 1.0 - densityThreshold));
-    float brightness = pow(magRand, 3.2);
-
-    // Subtle atmospheric scintillation (stronger near horizon)
-    float twinkle = 1.0 + sin(twinklePhase * (2.5 + rnd.y * 5.0) + rnd.z * 62.8318) * (0.28 * twinkleAmt);
-
-    float3 starColor = PA_StarBlackbodyColor(rnd.y);
-    return starColor * (core * brightness * twinkle);
-}
-
 // ============================================================================
-// Procedural Starfield + Milky Way Galactic Band
+// [3.7] Fast Baked Octahedral Starfield + Milky Way (1 Texture Tap at Night!)
 // ============================================================================
 float3 EvaluateStarfieldAndMilkyWay(
     float3 viewDir,
@@ -91,98 +54,35 @@ float3 EvaluateStarfieldAndMilkyWay(
     if (_PA_StarParams.x < 0.5 || viewDir.y <= -0.02)
         return float3(0.0, 0.0, 0.0);
 
-    float starIntensity = max(0.0, _PA_StarParams.y);
-    float starDensity   = clamp(_PA_StarParams.z, 0.1, 2.0);
-    float twinkleStr    = saturate(_PA_StarParams.w);
-    float mwIntensity   = max(0.0, _PA_MilkyWayParams.x);
-    float mwTilt        = _PA_MilkyWayParams.y;
-    float celestialRot  = _PA_MilkyWayParams.z;
-    float timeSec       = _PA_MilkyWayParams.w;
-
     // Smoothly suppress starlight during bright daylight so exposure/bloom never shows midday stars
     float skyLuma = dot(existingSkyLuminance, float3(0.2126, 0.7152, 0.0722));
     float daylightSuppression = exp(-skyLuma * 14.0);
     if (daylightSuppression < 0.002)
         return float3(0.0, 0.0, 0.0);
 
-    // Rotate celestial sphere around tilted polar axis
+    float twinkleStr   = saturate(_PA_StarParams.w);
+    float celestialRot = _PA_MilkyWayParams.z;
+    float timeSec      = _PA_MilkyWayParams.w;
+
+    // Rotate celestial sphere around tilted polar axis & fetch baked 2048x2048 Octahedral StarMap!
     float3 starDir = PA_RotateAroundAxis(viewDir, normalize(float3(0.0, 0.88, 0.47)), celestialRot);
+    float2 octUV = PA_DirToOctUV(starDir);
+    float3 celestial = _PAStarMapTex.SampleLevel(sampler_LinearClamp, octUV, 0).rgb;
 
-    // Stronger atmospheric twinkling near the horizon (real scintillation!)
-    float horizonTwinkle = twinkleStr * lerp(1.0, 2.4, pow(1.0 - saturate(viewDir.y), 2.5));
-
-    float3 stars = float3(0.0, 0.0, 0.0);
-    if (starIntensity > 0.001)
+    // Lightweight scintillation twinkling near the horizon (applies selectively to bright pinpoint stars)
+    if (twinkleStr > 0.001)
     {
-        // Tier 1: Bright 1st-2nd magnitude hero stars (sparse, vivid spectral colors)
-        float t1 = lerp(0.992, 0.960, saturate(starDensity * 0.5));
-        stars += EvaluateStarLayer(starDir, 115.0, t1, 52.0, timeSec, horizonTwinkle) * 3.8;
-
-        // Tier 2: Medium 3rd-4th magnitude constellation stars
-        float t2 = lerp(0.975, 0.900, saturate(starDensity * 0.5));
-        stars += EvaluateStarLayer(starDir, 235.0, t2, 64.0, timeSec * 1.15, horizonTwinkle * 0.8) * 1.5;
-
-        // Tier 3: Dense faint background starfield (5th-6th magnitude)
-        float t3 = lerp(0.945, 0.800, saturate(starDensity * 0.5));
-        stars += EvaluateStarLayer(starDir, 420.0, t3, 72.0, timeSec * 0.9, horizonTwinkle * 0.5) * 0.55;
-
-        stars *= starIntensity;
-    }
-
-    // Procedural Milky Way Galactic Plane + Great Rift dark dust lane
-    float3 milkyWay = float3(0.0, 0.0, 0.0);
-    if (mwIntensity > 0.001)
-    {
-        // Transform into tilted galactic coordinates (galDir.y = sin(galactic latitude))
-        float3 galDir = PA_RotateAroundAxis(starDir, normalize(float3(0.35, 0.0, 0.94)), mwTilt);
-        float galLat = galDir.y;
-        float galLon = atan2(galDir.z, galDir.x) / (2.0 * PI) + 0.5;
-
-        // Broad galactic glow + tighter bright core plane
-        float bandBroad = exp(-abs(galLat) * 4.2);
-        float bandCore  = exp(-galLat * galLat * 42.0);
-
-        // Galactic bulge centered near galLon = 0.5
-        float bulgeDist = abs(galLon - 0.5);
-        float bulge = exp(-bulgeDist * bulgeDist * 14.0) * exp(-galLat * galLat * 18.0);
-
-        float2 mwUV0 = float2(galLon * 3.0, galLat * 1.8 + 0.5);
-        float2 mwUV1 = float2(galLon * 7.5 + 0.23, galLat * 4.5 + 0.37);
-
-        #if defined(PHYSICAL_ATMOSPHERE_PROCEDURAL_CLOUDS_HLSL)
-            float4 n0 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, mwUV0, 0);
-            float4 n1 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, mwUV1 + (n0.ra - 0.5) * 0.14, 0);
-            float starCloud = saturate(n0.r * 0.55 + n1.a * 0.45);
-            // Dark Great Rift dust lane bisecting the bright galactic plane!
-            float riftNoise = saturate(n0.g * 0.55 + n1.b * 0.45);
-            float dustRift = exp(-galLat * galLat * 160.0) * smoothstep(0.34, 0.72, riftNoise);
-        #else
-            float starCloud = 0.65;
-            float dustRift = 0.0;
-        #endif
-
-        float mwMask = (bandBroad * 0.38 + bandCore * 0.95 + bulge * 0.85) * (0.35 + 0.95 * starCloud);
-        mwMask *= (1.0 - dustRift * 0.82);
-
-        // Warm creamy-gold galactic core transitioning to cool sapphire-indigo outer spiral arms
-        float3 outerArmColor = float3(0.32, 0.46, 0.82);
-        float3 coreBulgeColor = float3(0.95, 0.78, 0.56);
-        float3 mwColor = lerp(outerArmColor, coreBulgeColor, saturate(bulge * 1.35 + bandCore * 0.30));
-
-        // Add subtle pinpoint star shimmer concentrated inside the Milky Way clouds
-        float mwDustStars = 0.0;
-        if (bandBroad > 0.08 && starIntensity > 0.001)
-        {
-            float3 fineStar = EvaluateStarLayer(starDir * 1.37, 360.0, 0.86, 68.0, timeSec * 0.7, horizonTwinkle * 0.4);
-            mwDustStars = dot(fineStar, float3(0.33, 0.33, 0.34)) * (1.0 - dustRift * 0.75) * bandBroad;
-        }
-
-        milkyWay = (mwColor * mwMask * 0.028 + mwColor * mwDustStars * 0.85) * mwIntensity;
+        float starPeak = max(celestial.r, max(celestial.g, celestial.b));
+        float starMask = smoothstep(0.04, 0.25, starPeak);
+        float horizonBoost = lerp(0.55, 1.85, pow(1.0 - saturate(viewDir.y), 2.5));
+        float phase = dot(floor(starDir * 180.0), float3(12.9898, 78.233, 37.719));
+        float twinkle = 1.0 + sin(timeSec * 3.8 + phase) * (0.24 * twinkleStr * horizonBoost * starMask);
+        celestial *= max(0.2, twinkle);
     }
 
     // Horizon fade & exact atmospheric extinction (stars redden & dim naturally near horizon!)
     float horizonMask = smoothstep(-0.01, 0.06, viewDir.y);
-    return (stars + milkyWay) * skyTransmittance * daylightSuppression * horizonMask;
+    return celestial * skyTransmittance * daylightSuppression * horizonMask;
 }
 
 // ============================================================================

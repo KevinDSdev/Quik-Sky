@@ -423,6 +423,9 @@ float SampleProceduralCloudShadow(float3 posWS, PAAtmosphereParams p)
     float invSinSun = rcp(max(0.12, p.sunDirection.y));
     float accumOD = 0.0;
 
+    // [3.6] Limit cloud-in-mist shadows to the primary (lowest) shadow-casting cloud deck!
+    // Layers are sorted ascending by altitude, so breaking after the first shadow caster avoids
+    // multiplying texture fetches by 6x at every mist step while preserving hero sunbeams!
     [loop]
     for (int idx = 0; idx < layerCount; ++idx)
     {
@@ -446,6 +449,7 @@ float SampleProceduralCloudShadow(float3 posWS, PAAtmosphereParams p)
             max(0.05, geom.z), saturate(shape.w), wind.xy, wind.z, wind.w, false
         );
         accumOD += d * density * 1.45;
+        break;
     }
 
     float shadowTrans = exp(-accumOD);

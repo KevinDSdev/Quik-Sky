@@ -38,6 +38,9 @@ namespace PhysicalAtmosphere
         public const int CloudNoiseTexSize = 256;
         public const int CloudNoise3DSize = 128;
         public const int CloudErosion3DSize = 32;
+        public const int StarMapSize = 2048;
+        public const int AerialFroxelXY = 32;
+        public const int AerialFroxelZ = 32;
         public const int MaxCloudLayers = 6;
 
         // Shader property IDs (matching AtmosphereCommon.hlsl)
@@ -77,6 +80,7 @@ namespace PhysicalAtmosphere
         public static readonly int PropCloudNoiseTex = Shader.PropertyToID("_PACloudNoiseTex");
         public static readonly int PropCloudNoise3D = Shader.PropertyToID("_PACloudNoise3D");
         public static readonly int PropCloudErosion3D = Shader.PropertyToID("_PACloudErosion3D");
+        public static readonly int PropStarMapTex = Shader.PropertyToID("_PAStarMapTex");
 
         private static readonly int PropTransmittanceLutRW = Shader.PropertyToID("_PATransmittanceLUT_RW");
         private static readonly int PropMultiScatteringLutRW = Shader.PropertyToID("_PAMultiScatteringLUT_RW");
@@ -84,6 +88,7 @@ namespace PhysicalAtmosphere
         private static readonly int PropCloudNoiseTexRW = Shader.PropertyToID("_PACloudNoiseTex_RW");
         private static readonly int PropCloudNoise3DRW = Shader.PropertyToID("_PACloudNoise3D_RW");
         private static readonly int PropCloudErosion3DRW = Shader.PropertyToID("_PACloudErosion3D_RW");
+        private static readonly int PropStarMapTexRW = Shader.PropertyToID("_PAStarMapTex_RW");
         private static readonly int PropNightAirglowColor = Shader.PropertyToID("_NightAirglowColor");
 
         [Header("Profile & Resources")]
@@ -132,6 +137,9 @@ namespace PhysicalAtmosphere
         public RenderTexture CloudNoiseTexture { get; private set; }
         public RenderTexture CloudNoise3DTexture { get; private set; }
         public RenderTexture CloudErosion3DTexture { get; private set; }
+        public RenderTexture StarMapTexture { get; private set; }
+
+        public int KernelAerialFroxel { get; private set; } = -1;
 
         private int m_KernelTransmittance = -1;
         private int m_KernelMultiScattering = -1;
@@ -139,12 +147,15 @@ namespace PhysicalAtmosphere
         private int m_KernelCloudNoise = -1;
         private int m_KernelCloudNoise3D = -1;
         private int m_KernelCloudErosion3D = -1;
+        private int m_KernelStarMap = -1;
 
         private bool m_StaticLutsDirty = true;
         private bool m_SkyViewDirty = true;
+        private bool m_StarMapDirty = true;
         private bool m_CloudNoiseGenerated = false;
         private bool m_CloudNoise3DGenerated = false;
         private bool m_CloudErosion3DGenerated = false;
+        private int m_LastStarHash;
 
         // Preallocated zero-GC arrays for uploading up to 6 altitude-sorted cloud layers
         private readonly List<CloudLayerSettings> m_SortedCloudLayers = new List<CloudLayerSettings>(MaxCloudLayers);
@@ -277,6 +288,8 @@ namespace PhysicalAtmosphere
                 m_KernelCloudNoise = -1;
                 m_KernelCloudNoise3D = -1;
                 m_KernelCloudErosion3D = -1;
+                m_KernelStarMap = -1;
+                KernelAerialFroxel = -1;
                 return;
             }
 
@@ -286,6 +299,8 @@ namespace PhysicalAtmosphere
             m_KernelCloudNoise = lutComputeShader.FindKernel("ComputeCloudNoiseTex");
             m_KernelCloudNoise3D = lutComputeShader.FindKernel("ComputeCloudNoise3D");
             m_KernelCloudErosion3D = lutComputeShader.FindKernel("ComputeCloudErosion3D");
+            m_KernelStarMap = lutComputeShader.FindKernel("ComputeStarMap");
+            KernelAerialFroxel = lutComputeShader.FindKernel("ComputeAerialPerspectiveLUT");
         }
 
         private void EnsureRenderTextures()
@@ -379,6 +394,37 @@ namespace PhysicalAtmosphere
                 CloudErosion3DTexture.Create();
                 m_CloudErosion3DGenerated = false;
             }
+
+            // [3.7] One-time baked 2048x2048 pole-free Octahedral Starfield & Milky Way map
+            GraphicsFormat starMapFormat = SystemInfo.IsFormatSupported(GraphicsFormat.B10G11R11_UFloatPack32, GraphicsFormatUsage.LoadStore)
+                ? GraphicsFormat.B10G11R11_UFloatPack32
+                : GraphicsFormat.R16G16B16A16_SFloat;
+
+            if (StarMapTexture == null || !StarMapTexture.IsCreated() || StarMapTexture.width != StarMapSize || StarMapTexture.graphicsFormat != starMapFormat)
+            {
+                if (StarMapTexture != null)
+                    StarMapTexture.Release();
+
+                var descStar = new RenderTextureDescriptor(StarMapSize, StarMapSize)
+                {
+                    graphicsFormat = starMapFormat,
+                    depthBufferBits = 0,
+                    msaaSamples = 1,
+                    enableRandomWrite = true,
+                    useMipMap = false,
+                    autoGenerateMips = false,
+                    sRGB = false
+                };
+                StarMapTexture = new RenderTexture(descStar)
+                {
+                    name = "PA_StarMapTex",
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp,
+                    hideFlags = HideFlags.DontSave
+                };
+                StarMapTexture.Create();
+                m_StarMapDirty = true;
+            }
         }
 
         private static RenderTexture EnsureLutRT(RenderTexture rt, int width, int height, string rtName)
@@ -428,6 +474,9 @@ namespace PhysicalAtmosphere
             ReleaseRT(CloudErosion3DTexture);
             CloudErosion3DTexture = null;
             m_CloudErosion3DGenerated = false;
+            ReleaseRT(StarMapTexture);
+            StarMapTexture = null;
+            m_StarMapDirty = true;
         }
 
         private static void ReleaseRT(RenderTexture rt)
@@ -468,6 +517,7 @@ namespace PhysicalAtmosphere
             // 2. Detect parameter changes so we only re-dispatch compute LUTs when needed
             int staticHash = ComputeStaticParamsHash();
             int dynamicHash = ComputeDynamicParamsHash();
+            int starHash = ComputeStarParamsHash();
 
             if (forceImmediate || staticHash != m_LastStaticHash || TransmittanceLUT == null || !TransmittanceLUT.IsCreated())
             {
@@ -482,6 +532,12 @@ namespace PhysicalAtmosphere
                 m_SkyViewDirty = true;
                 m_PendingGiUpdate = true;
                 m_LastDynamicHash = dynamicHash;
+            }
+
+            if (forceImmediate || starHash != m_LastStarHash || StarMapTexture == null || !StarMapTexture.IsCreated())
+            {
+                m_StarMapDirty = true;
+                m_LastStarHash = starHash;
             }
 
             // 3. Push all uniform parameters to global shader state
@@ -532,6 +588,16 @@ namespace PhysicalAtmosphere
                     lutComputeShader.Dispatch(m_KernelCloudErosion3D, groupsErosion, groupsErosion, groupsErosion);
                     m_CloudErosion3DGenerated = true;
                 }
+
+                // [3.7] Bake 2048x2048 Octahedral Starfield & Milky Way ONCE (re-baked only if star/Milky Way params change!)
+                if (m_StarMapDirty && profile.enableStars && StarMapTexture != null && CloudNoiseTexture != null && m_KernelStarMap >= 0)
+                {
+                    lutComputeShader.SetTexture(m_KernelStarMap, PropCloudNoiseTex, CloudNoiseTexture);
+                    lutComputeShader.SetTexture(m_KernelStarMap, PropStarMapTexRW, StarMapTexture);
+                    int groupsStar = Mathf.CeilToInt(StarMapSize / 8f);
+                    lutComputeShader.Dispatch(m_KernelStarMap, groupsStar, groupsStar, 1);
+                    m_StarMapDirty = false;
+                }
             }
 
             // 5. Bind persistent LUTs & cloud noise volumes globally
@@ -541,6 +607,7 @@ namespace PhysicalAtmosphere
             if (CloudNoiseTexture != null) Shader.SetGlobalTexture(PropCloudNoiseTex, CloudNoiseTexture);
             if (CloudNoise3DTexture != null) Shader.SetGlobalTexture(PropCloudNoise3D, CloudNoise3DTexture);
             if (CloudErosion3DTexture != null) Shader.SetGlobalTexture(PropCloudErosion3D, CloudErosion3DTexture);
+            if (StarMapTexture != null) Shader.SetGlobalTexture(PropStarMapTex, StarMapTexture);
 
             // 6. Sync skybox material settings & RenderSettings.skybox
             SyncSkyboxMaterial();
@@ -902,6 +969,20 @@ namespace PhysicalAtmosphere
                 h = h * 31 + profile.multiScatteringStrength.GetHashCode();
                 h = h * 31 + profile.groundHazeStrength.GetHashCode();
                 h = h * 31 + profile.skyExposure.GetHashCode();
+                return h;
+            }
+        }
+
+        private int ComputeStarParamsHash()
+        {
+            unchecked
+            {
+                int h = 31;
+                h = h * 31 + profile.enableStars.GetHashCode();
+                h = h * 31 + profile.starIntensity.GetHashCode();
+                h = h * 31 + profile.starDensity.GetHashCode();
+                h = h * 31 + profile.milkyWayIntensity.GetHashCode();
+                h = h * 31 + profile.milkyWayTilt.GetHashCode();
                 return h;
             }
         }
