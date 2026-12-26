@@ -128,7 +128,7 @@ namespace PhysicalAtmosphere.Editor
                 }
             }
 
-            // 5. Clouds (Multi-Layer Procedural Stack)
+            // 5. Clouds (Multi-Layer Procedural & Volumetric 3D Stack)
             if (DrawSectionHeader("Clouds", "Clouds (Multi-Layer Stack)", true))
             {
                 var cloudModeProp = DrawProp("cloudMode");
@@ -136,13 +136,31 @@ namespace PhysicalAtmosphere.Editor
 
                 if (cMode != CloudMode.Off)
                 {
+                    if (cMode == CloudMode.Volumetric3D || cMode == CloudMode.Hybrid)
+                    {
+                        EditorGUI.indentLevel++;
+                        var qualProp = DrawProp("volumetricCloudQuality");
+                        if (qualProp != null && (VolumetricCloudQuality)qualProp.enumValueIndex == VolumetricCloudQuality.Custom)
+                        {
+                            DrawProp("volumetricCloudSteps");
+                            DrawProp("volumetricCloudSunSteps");
+                            DrawProp("volumetricCloudDetailErosion");
+                            DrawProp("volumetricCloudResolution");
+                        }
+                        EditorGUI.indentLevel--;
+                        EditorGUILayout.Space(2);
+                    }
+
                     DrawProp("cloudShadowInMist");
                     EditorGUILayout.Space(4);
 
                     // Quick Cloud Layer Stack Builder
                     EditorGUILayout.BeginVertical(EditorStyles.helpBox);
                     int layerCount = profile.cloudLayers != null ? profile.cloudLayers.Count : 0;
-                    EditorGUILayout.LabelField($"Add Cloud Layer ({layerCount} / {PhysicalAtmosphereController.MaxCloudLayers} active max)", EditorStyles.miniBoldLabel);
+                    string modeLabel = cMode == CloudMode.Volumetric3D
+                        ? "Volumetric 3D"
+                        : (cMode == CloudMode.Hybrid ? "Hybrid: Per-Layer Shell / Volumetric" : "Layered Shells");
+                    EditorGUILayout.LabelField($"Add Cloud Layer ({layerCount} / {PhysicalAtmosphereController.MaxCloudLayers} max — {modeLabel})", EditorStyles.miniBoldLabel);
 
                     EditorGUILayout.BeginHorizontal();
                     DrawAddCloudLayerButton(profile, "+ Cumulus", CloudShapeType.Cumulus);
@@ -267,8 +285,16 @@ namespace PhysicalAtmosphere.Editor
                 if (profile.cloudLayers == null)
                     profile.cloudLayers = new System.Collections.Generic.List<CloudLayerSettings>();
                 var newLayer = CloudLayerSettings.CreateDefault(shapeType, profile.cloudLayers.Count);
+
+                // Match the currently active Cloud Mode (preserve Volumetric3D / Hybrid instead of resetting!)
+                if (profile.cloudMode == CloudMode.ProceduralLayered)
+                    newLayer.renderMode = CloudLayerRenderMode.LayeredShell;
+                else if (profile.cloudMode == CloudMode.Volumetric3D && shapeType != CloudShapeType.Cirrus)
+                    newLayer.renderMode = CloudLayerRenderMode.Volumetric3D;
+                else if (profile.cloudMode == CloudMode.Off)
+                    profile.cloudMode = CloudMode.Hybrid;
+
                 profile.cloudLayers.Add(newLayer);
-                profile.cloudMode = CloudMode.ProceduralLayered;
                 NotifyProfileEdited(profile);
             }
         }

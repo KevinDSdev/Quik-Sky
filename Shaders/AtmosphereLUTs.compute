@@ -2,6 +2,8 @@
 #pragma kernel ComputeMultiScatteringLUT
 #pragma kernel ComputeSkyViewLUT
 #pragma kernel ComputeCloudNoiseTex
+#pragma kernel ComputeCloudNoise3D
+#pragma kernel ComputeCloudErosion3D
 
 #include "AtmosphereCommon.hlsl"
 
@@ -10,6 +12,8 @@ RWTexture2D<float4> _PATransmittanceLUT_RW;
 RWTexture2D<float4> _PAMultiScatteringLUT_RW;
 RWTexture2D<float4> _PASkyViewLUT_RW;
 RWTexture2D<float4> _PACloudNoiseTex_RW;
+RWTexture3D<float4> _PACloudNoise3D_RW;
+RWTexture3D<float4> _PACloudErosion3D_RW;
 
 // Read-only SRVs for downstream kernels
 Texture2D<float4> _PATransmittanceLUT;
@@ -304,4 +308,155 @@ void ComputeCloudNoiseTex(uint3 id : SV_DispatchThreadID)
     float wisp = w0 * 0.44 + w1 * 0.28 + w2 * 0.18 + w3 * 0.10;
 
     _PACloudNoiseTex_RW[id.xy] = float4(saturate(perlin), saturate(billow), saturate(worley), saturate(wisp));
+}
+
+// ============================================================================
+// Kernel 5: Seamless Tileable 128x128x128 3D Cloud Base Shape Volume (Run ONCE!)
+//   R: High-contrast Perlin-Worley 3D base domes (sculpted cumulus lobes)
+//   G: Inverted 3D Worley freq 4 (large rounded cauliflower billows)
+//   B: Inverted 3D Worley freq 8 (medium billowing turrets)
+//   A: Inverted 3D Worley freq 16 (fine cluster lobes)
+// ============================================================================
+#define PA_CLOUD_NOISE_3D_SIZE   128
+#define PA_CLOUD_EROSION_3D_SIZE 32
+
+float3 PA_TileHash33(float3 p, float period)
+{
+    p = p - floor(p / period) * period;
+    p = frac(p * float3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return frac((p.xxy + p.yxx) * p.zyx);
+}
+
+float PA_TileGradNoise3D(float3 uvw, float period, float3 seed)
+{
+    float3 p = uvw * period;
+    float3 i = floor(p);
+    float3 f = frac(p);
+    float3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    float3 g000 = normalize(PA_TileHash33(i + float3(0, 0, 0) + seed, period) * 2.0 - 1.0 + 1e-4);
+    float3 g100 = normalize(PA_TileHash33(i + float3(1, 0, 0) + seed, period) * 2.0 - 1.0 + 1e-4);
+    float3 g010 = normalize(PA_TileHash33(i + float3(0, 1, 0) + seed, period) * 2.0 - 1.0 + 1e-4);
+    float3 g110 = normalize(PA_TileHash33(i + float3(1, 1, 0) + seed, period) * 2.0 - 1.0 + 1e-4);
+    float3 g001 = normalize(PA_TileHash33(i + float3(0, 0, 1) + seed, period) * 2.0 - 1.0 + 1e-4);
+    float3 g101 = normalize(PA_TileHash33(i + float3(1, 0, 1) + seed, period) * 2.0 - 1.0 + 1e-4);
+    float3 g011 = normalize(PA_TileHash33(i + float3(0, 1, 1) + seed, period) * 2.0 - 1.0 + 1e-4);
+    float3 g111 = normalize(PA_TileHash33(i + float3(1, 1, 1) + seed, period) * 2.0 - 1.0 + 1e-4);
+
+    float n000 = dot(g000, f - float3(0, 0, 0));
+    float n100 = dot(g100, f - float3(1, 0, 0));
+    float n010 = dot(g010, f - float3(0, 1, 0));
+    float n110 = dot(g110, f - float3(1, 1, 0));
+    float n001 = dot(g001, f - float3(0, 0, 1));
+    float n101 = dot(g101, f - float3(1, 0, 1));
+    float n011 = dot(g011, f - float3(0, 1, 1));
+    float n111 = dot(g111, f - float3(1, 1, 1));
+
+    float nx00 = lerp(n000, n100, u.x);
+    float nx10 = lerp(n010, n110, u.x);
+    float nx01 = lerp(n001, n101, u.x);
+    float nx11 = lerp(n011, n111, u.x);
+
+    float nxy0 = lerp(nx00, nx10, u.y);
+    float nxy1 = lerp(nx01, nx11, u.y);
+    return lerp(nxy0, nxy1, u.z) * 0.5 + 0.5;
+}
+
+// High-contrast rounded cauliflower 3D inverted Worley (quadratic dome falloff -> bold puffed spheres!)
+float PA_TileWorley3D(float3 uvw, float period, float3 seed)
+{
+    float3 p = uvw * period;
+    float3 i = floor(p);
+    float3 f = frac(p);
+    float minDistSq = 4.0;
+
+    [unroll]
+    for (int z = -1; z <= 1; ++z)
+    {
+        [unroll]
+        for (int y = -1; y <= 1; ++y)
+        {
+            [unroll]
+            for (int x = -1; x <= 1; ++x)
+            {
+                float3 nb = float3((float)x, (float)y, (float)z);
+                float3 cell = i + nb;
+                float3 wrapped = cell - floor(cell / period) * period;
+                float3 jitter = PA_TileHash33(wrapped + seed, period);
+                float3 diff = nb + jitter - f;
+                minDistSq = min(minDistSq, dot(diff, diff));
+            }
+        }
+    }
+    return saturate(1.0 - minDistSq * 1.15);
+}
+
+float PA_Remap3D(float v, float lo, float hi)
+{
+    return saturate((v - lo) / max(1e-4, hi - lo));
+}
+
+[numthreads(4, 4, 4)]
+void ComputeCloudNoise3D(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= PA_CLOUD_NOISE_3D_SIZE || id.y >= PA_CLOUD_NOISE_3D_SIZE || id.z >= PA_CLOUD_NOISE_3D_SIZE)
+        return;
+
+    float3 uvw = (float3(id.xyz) + 0.5) / (float)PA_CLOUD_NOISE_3D_SIZE;
+
+    // 4-octave 3D Perlin FBM with boosted contrast for distinct cloud islands
+    float perlinRaw =
+        PA_TileGradNoise3D(uvw,  4.0, float3(1, 2, 3)) * 0.500 +
+        PA_TileGradNoise3D(uvw,  8.0, float3(5, 1, 7)) * 0.250 +
+        PA_TileGradNoise3D(uvw, 16.0, float3(3, 9, 2)) * 0.150 +
+        PA_TileGradNoise3D(uvw, 32.0, float3(8, 4, 6)) * 0.100;
+    float perlin3D = PA_Remap3D(perlinRaw, 0.24, 0.78);
+
+    // 3 octaves of bold cauliflower 3D Inverted Worley (Schneider / HDRP Shape Texture layout!)
+    float w4  = PA_TileWorley3D(uvw,  4.0, float3(2, 5, 1));
+    float w8  = PA_TileWorley3D(uvw,  8.0, float3(7, 3, 6));
+    float w16 = PA_TileWorley3D(uvw, 16.0, float3(4, 8, 9));
+
+    float worleyFbm = w4 * 0.625 + w8 * 0.250 + w16 * 0.125;
+
+    // Classic Schneider/HDRP Perlin-Worley dilation: puffy bulbous domes with crisp dark voids!
+    float perlinWorley = PA_Remap3D(perlin3D, (1.0 - worleyFbm) * 0.65, 1.0);
+
+    _PACloudNoise3D_RW[id.xyz] = float4(
+        saturate(perlinWorley),
+        saturate(w4),
+        saturate(w8),
+        saturate(w16)
+    );
+}
+
+// ============================================================================
+// Kernel 6: Seamless Tileable 32x32x32 3D Cloud Detail Erosion Volume (Run ONCE!)
+//   R: High-freq Inverted 3D Worley freq 4 (coarse edge carving)
+//   G: High-freq Inverted 3D Worley freq 8 (medium cotton tufts)
+//   B: High-freq Inverted 3D Worley freq 16 (fine wispy cauliflower bites)
+//   A: 3D Perlin turbulence (wind-sheared edge wisps)
+// ============================================================================
+[numthreads(4, 4, 4)]
+void ComputeCloudErosion3D(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= PA_CLOUD_EROSION_3D_SIZE || id.y >= PA_CLOUD_EROSION_3D_SIZE || id.z >= PA_CLOUD_EROSION_3D_SIZE)
+        return;
+
+    float3 uvw = (float3(id.xyz) + 0.5) / (float)PA_CLOUD_EROSION_3D_SIZE;
+
+    float e4  = PA_TileWorley3D(uvw,  4.0, float3(11, 4, 7));
+    float e8  = PA_TileWorley3D(uvw,  8.0, float3(3, 13, 5));
+    float e16 = PA_TileWorley3D(uvw, 16.0, float3(9, 2, 14));
+    float turb =
+        PA_TileGradNoise3D(uvw, 4.0, float3(6, 11, 2)) * 0.65 +
+        PA_TileGradNoise3D(uvw, 8.0, float3(12, 3, 9)) * 0.35;
+
+    _PACloudErosion3D_RW[id.xyz] = float4(
+        saturate(e4),
+        saturate(e8),
+        saturate(e16),
+        saturate(turb)
+    );
 }

@@ -14,7 +14,44 @@ namespace PhysicalAtmosphere
     public enum CloudMode
     {
         Off = 0,
-        ProceduralLayered = 1
+        [InspectorName("Layered Shells (All Fast Shells)")]
+        ProceduralLayered = 1,
+        [InspectorName("Volumetric 3D (All Volumetric)")]
+        Volumetric3D = 2,
+        [InspectorName("Hybrid (Mix Layered Shells + Volumetric 3D)")]
+        Hybrid = 3
+    }
+
+    public enum CloudLayerRenderMode
+    {
+        [InspectorName("Layered Shell (Fast)")]
+        LayeredShell = 0,
+        [InspectorName("Volumetric 3D (Raymarched)")]
+        Volumetric3D = 1
+    }
+
+    public enum VolumetricCloudQuality
+    {
+        [InspectorName("Low (Fastest - Half Res, 24 Steps)")]
+        Low = 0,
+        [InspectorName("Medium (Balanced - Half Res, 40 Steps)")]
+        Medium = 1,
+        [InspectorName("High (Recommended - 75% Res, 56 Steps)")]
+        High = 2,
+        [InspectorName("Ultra (Cinematic - Full Res, 72 Steps)")]
+        Ultra = 3,
+        [InspectorName("Custom")]
+        Custom = 4
+    }
+
+    public enum VolumetricCloudResolution
+    {
+        [InspectorName("Half Resolution (50% - Fastest)")]
+        Half = 0,
+        [InspectorName("Three-Quarter Resolution (75%)")]
+        ThreeQuarter = 1,
+        [InspectorName("Full Resolution (100% - Sharpest)")]
+        Full = 2
     }
 
     public enum MistFogMode
@@ -48,6 +85,8 @@ namespace PhysicalAtmosphere
     {
         public string name = "Cloud Layer";
         public bool enabled = true;
+        [Tooltip("Used when Cloud Mode is set to Hybrid: choose whether this layer renders as a fast Layered Shell or full Volumetric 3D.")]
+        public CloudLayerRenderMode renderMode = CloudLayerRenderMode.Volumetric3D;
         public CloudShapeType shapeType = CloudShapeType.Stratocumulus;
 
         [Tooltip("Curved atmospheric shell altitude in km (layers automatically sort lowest -> highest on GPU).")]
@@ -62,8 +101,8 @@ namespace PhysicalAtmosphere
         [Tooltip("Edge softness / feathering.")]
         [Range(0.05f, 1f)] public float softness = 0.48f;
 
-        [Tooltip("Virtual thickness in km driving 3D directional relief self-shadowing & horizon obliquity.")]
-        [Range(0.15f, 4f)] public float thicknessKm = 1.3f;
+        [Tooltip("Cloud layer vertical thickness in km (in Volumetric 3D mode, 2.0-5.0 km creates dramatic towering cumulus domes).")]
+        [Range(0.15f, 10f)] public float thicknessKm = 2.4f;
 
         [Tooltip("Pattern scale (smaller = massive sweeping cloud decks, larger = smaller scattered clouds).")]
         [Range(0.1f, 4f)] public float scale = 1.0f;
@@ -110,16 +149,17 @@ namespace PhysicalAtmosphere
                 case CloudShapeType.Cumulus:
                     return new CloudLayerSettings
                     {
-                        name = "Cumulus (Puffy)",
+                        name = "Cumulus (Towering 3D)",
+                        renderMode = CloudLayerRenderMode.Volumetric3D,
                         shapeType = CloudShapeType.Cumulus,
-                        altitudeKm = 2.8f,
-                        coverage = 0.42f,
-                        density = 1.35f,
-                        softness = 0.34f,
-                        thicknessKm = 1.6f,
-                        scale = 1.15f,
-                        detailStrength = 0.78f,
-                        stretch = 1.05f,
+                        altitudeKm = 1.8f,
+                        coverage = 0.48f,
+                        density = 1.25f,
+                        softness = 0.30f,
+                        thicknessKm = 2.8f,
+                        scale = 1.0f,
+                        detailStrength = 0.82f,
+                        stretch = 1.0f,
                         windDirectionDeg = 20f,
                         windSpeedKmPerSec = 0.020f,
                         seedOffset = seed,
@@ -134,6 +174,7 @@ namespace PhysicalAtmosphere
                     return new CloudLayerSettings
                     {
                         name = "Stratocumulus (Layered Banks)",
+                        renderMode = CloudLayerRenderMode.Volumetric3D,
                         shapeType = CloudShapeType.Stratocumulus,
                         altitudeKm = 4.2f,
                         coverage = 0.48f,
@@ -157,6 +198,7 @@ namespace PhysicalAtmosphere
                     return new CloudLayerSettings
                     {
                         name = "Stratus (Overcast Deck)",
+                        renderMode = CloudLayerRenderMode.Volumetric3D,
                         shapeType = CloudShapeType.Stratus,
                         altitudeKm = 3.0f,
                         coverage = 0.72f,
@@ -180,6 +222,7 @@ namespace PhysicalAtmosphere
                     return new CloudLayerSettings
                     {
                         name = "Altocumulus (Dappled Twilight)",
+                        renderMode = CloudLayerRenderMode.LayeredShell,
                         shapeType = CloudShapeType.Altocumulus,
                         altitudeKm = 6.4f,
                         coverage = 0.48f,
@@ -204,6 +247,7 @@ namespace PhysicalAtmosphere
                     return new CloudLayerSettings
                     {
                         name = "Cirrus (High Feathery Wisps)",
+                        renderMode = CloudLayerRenderMode.LayeredShell,
                         shapeType = CloudShapeType.Cirrus,
                         altitudeKm = 10.5f,
                         coverage = 0.42f,
@@ -413,12 +457,69 @@ namespace PhysicalAtmosphere
         [Tooltip("Render volumetric mist at half resolution (~4x faster) with depth-aware bilateral upsampling.")]
         public bool mistHalfResolution = false;
 
-        [Header("Clouds (Multi-Layer Procedural Stack)")]
-        [Tooltip("Cloud rendering mode. ProceduralLayered renders up to 6 altitude-sorted curved cloud layers backed by a seamless GPU noise atlas.")]
-        public CloudMode cloudMode = CloudMode.ProceduralLayered;
+        [Header("Clouds (Multi-Layer Procedural & Volumetric Stack)")]
+        [Tooltip("Off = disabled. Layered Shells = all fast curved shells. Volumetric 3D = all full 3D raymarched. Hybrid = mix Layered Shells and Volumetric 3D per layer in the same stack!")]
+        public CloudMode cloudMode = CloudMode.Hybrid;
+
+        [Tooltip("Performance vs. visual fidelity preset for Volumetric 3D clouds.")]
+        public VolumetricCloudQuality volumetricCloudQuality = VolumetricCloudQuality.High;
+
+        [Tooltip("Raymarch steps per volumetric cloud layer (used when Quality = Custom).")]
+        [Range(12, 96)] public int volumetricCloudSteps = 60;
+
+        [Tooltip("3D sun-marching self-shadow steps inside volumetric clouds (used when Quality = Custom).")]
+        [Range(3, 8)] public int volumetricCloudSunSteps = 6;
+
+        [Tooltip("Enable high-frequency 3D Worley detail erosion on volumetric clouds (used when Quality = Custom).")]
+        public bool volumetricCloudDetailErosion = true;
+
+        [Tooltip("Render resolution for Volumetric 3D clouds (used when Quality = Custom; Half & ThreeQuarter use depth-aware bilateral upsampling).")]
+        public VolumetricCloudResolution volumetricCloudResolution = VolumetricCloudResolution.Half;
 
         [Tooltip("Strength of overhead cloud shadows projected into Volumetric Mist (from layers with Cast Mist Shadows enabled).")]
         [Range(0f, 1f)] public float cloudShadowInMist = 0.7f;
+
+        public void GetResolvedVolumetricCloudQuality(out int steps, out int sunSteps, out bool detailErosion, out VolumetricCloudResolution resolution)
+        {
+            switch (volumetricCloudQuality)
+            {
+                case VolumetricCloudQuality.Low:
+                    steps = 24;
+                    sunSteps = 4;
+                    detailErosion = false;
+                    resolution = VolumetricCloudResolution.Half;
+                    break;
+
+                case VolumetricCloudQuality.Medium:
+                    steps = 40;
+                    sunSteps = 5;
+                    detailErosion = true;
+                    resolution = VolumetricCloudResolution.Half;
+                    break;
+
+                case VolumetricCloudQuality.High:
+                    steps = 56;
+                    sunSteps = 6;
+                    detailErosion = true;
+                    resolution = VolumetricCloudResolution.ThreeQuarter;
+                    break;
+
+                case VolumetricCloudQuality.Ultra:
+                    steps = 72;
+                    sunSteps = 7;
+                    detailErosion = true;
+                    resolution = VolumetricCloudResolution.Full;
+                    break;
+
+                case VolumetricCloudQuality.Custom:
+                default:
+                    steps = Mathf.Clamp(volumetricCloudSteps, 12, 96);
+                    sunSteps = Mathf.Clamp(volumetricCloudSunSteps, 3, 8);
+                    detailErosion = volumetricCloudDetailErosion;
+                    resolution = volumetricCloudResolution;
+                    break;
+            }
+        }
 
         [Tooltip("Stack up to 6 simultaneous cloud layers of any shape type (Cumulus, Stratocumulus, Stratus, Altocumulus, Cirrus). Automatically sorted by altitude.")]
         public List<CloudLayerSettings> cloudLayers = new List<CloudLayerSettings>
@@ -613,7 +714,9 @@ namespace PhysicalAtmosphere
             mistRaymarchSteps = 16;
             mistHalfResolution = false;
 
-            cloudMode = CloudMode.ProceduralLayered;
+            // Preserve Volumetric 3D if the user already enabled it; otherwise default to Procedural Layered
+            if (cloudMode == CloudMode.Off)
+                cloudMode = CloudMode.ProceduralLayered;
             cloudShadowInMist = 0.7f;
             if (cloudLayers == null)
                 cloudLayers = new List<CloudLayerSettings>();

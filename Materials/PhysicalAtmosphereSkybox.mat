@@ -27,6 +27,6 @@ Material:
     m_Floats:
     - _UseSkyViewLUT: 0
     m_Colors:
-    - _NightAirglowColor: {r: 0.004, g: 0.008, b: 0.018, a: 1}
+    - _NightAirglowColor: {r: 0.0025, g: 0.0045, b: 0.0095, a: 1}
   m_BuildTextureStacks: []
   m_AllowLocking: 1

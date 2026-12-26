@@ -8,9 +8,9 @@ namespace PhysicalAtmosphere
 {
     /// <summary>
     /// URP 17 (Unity 6) RenderGraph Renderer Feature for Physical Atmosphere.
-    /// - Pass 1 (BeforeRenderingOpaques): Synchronizes atmosphere globals & LUT bindings.
-    /// - Pass 2 (BeforeRenderingTransparents): Unified Aerial Perspective & Volumetric Mist / God Rays
-    ///   (with optional half-resolution volumetric raymarching + depth-aware bilateral upsampling).
+    /// - Pass 1 (BeforeRenderingOpaques): Synchronizes atmosphere globals, LUTs & cloud noise volumes.
+    /// - Pass 2 (BeforeRenderingTransparents): Unified Aerial Perspective, Stackable 3D Volumetric Clouds
+    ///   (with quality-scaled bilateral upsampling), and Analytic / Volumetric Ground Mist & God Rays.
     /// </summary>
     public class PhysicalAtmosphereRendererFeature : ScriptableRendererFeature
     {
@@ -76,9 +76,14 @@ namespace PhysicalAtmosphere
             var profile = controller.profile;
             bool fogActive = profile.fogMode != MistFogMode.Off && profile.mistDensity > 1e-6f;
             bool volumetricMistActive = profile.fogMode == MistFogMode.Volumetric && profile.mistDensity > 1e-6f;
-            if ((profile.enableAerialPerspective || fogActive) && EnsureAerialMaterial())
+            bool volumetricCloudsActive =
+                (profile.cloudMode == CloudMode.Volumetric3D || profile.cloudMode == CloudMode.Hybrid) &&
+                profile.cloudLayers != null && profile.cloudLayers.Count > 0;
+
+            if ((profile.enableAerialPerspective || fogActive || volumetricCloudsActive) && EnsureAerialMaterial())
             {
-                m_AerialPass.Setup(m_AerialMaterial, volumetricMistActive, profile.mistHalfResolution);
+                profile.GetResolvedVolumetricCloudQuality(out _, out _, out _, out VolumetricCloudResolution volCloudRes);
+                m_AerialPass.Setup(m_AerialMaterial, volumetricMistActive, profile.mistHalfResolution, volumetricCloudsActive, volCloudRes);
                 renderer.EnqueuePass(m_AerialPass);
             }
         }
@@ -130,6 +135,10 @@ namespace PhysicalAtmosphere
                             cmd.SetGlobalTexture(PhysicalAtmosphereController.PropSkyViewLut, (RenderTargetIdentifier)ctrl.SkyViewLUT);
                         if (ctrl.CloudNoiseTexture != null)
                             cmd.SetGlobalTexture(PhysicalAtmosphereController.PropCloudNoiseTex, (RenderTargetIdentifier)ctrl.CloudNoiseTexture);
+                        if (ctrl.CloudNoise3DTexture != null)
+                            cmd.SetGlobalTexture(PhysicalAtmosphereController.PropCloudNoise3D, (RenderTargetIdentifier)ctrl.CloudNoise3DTexture);
+                        if (ctrl.CloudErosion3DTexture != null)
+                            cmd.SetGlobalTexture(PhysicalAtmosphereController.PropCloudErosion3D, (RenderTargetIdentifier)ctrl.CloudErosion3DTexture);
                     });
                 }
             }
@@ -138,27 +147,35 @@ namespace PhysicalAtmosphere
         private sealed class AerialPerspectivePass : ScriptableRenderPass
         {
             private static readonly int PropVolumetricMistTex = Shader.PropertyToID("_PAVolumetricMistTex");
+            private static readonly int PropVolumetricCloudsTex = Shader.PropertyToID("_PAVolumetricCloudsTex");
 
             private readonly ProfilingSampler m_MistHalfResSampler = new ProfilingSampler("PhysicalAtmosphere.VolumetricMistHalfRes");
+            private readonly ProfilingSampler m_VolCloudsSampler = new ProfilingSampler("PhysicalAtmosphere.VolumetricClouds");
+
             private Material m_Material;
             private bool m_MistActive;
             private bool m_MistHalfRes;
+            private bool m_VolCloudsActive;
+            private VolumetricCloudResolution m_VolCloudRes;
 
             public AerialPerspectivePass()
             {
                 profilingSampler = new ProfilingSampler("PhysicalAtmosphere.AerialAndComposite");
             }
 
-            public void Setup(Material material, bool mistActive, bool mistHalfRes)
+            public void Setup(Material material, bool mistActive, bool mistHalfRes, bool volCloudsActive, VolumetricCloudResolution volCloudRes)
             {
                 m_Material = material;
                 m_MistActive = mistActive;
                 m_MistHalfRes = mistHalfRes;
+                m_VolCloudsActive = volCloudsActive;
+                m_VolCloudRes = volCloudRes;
             }
 
-            private class MistPassData
+            private class SubPassData
             {
                 public Material material;
+                public int passIndex;
             }
 
             private class CompositePassData
@@ -180,6 +197,7 @@ namespace PhysicalAtmosphere
                 var sourceDesc = renderGraph.GetTextureDesc(source);
 
                 TextureHandle mistTex = TextureHandle.nullHandle;
+                TextureHandle cloudsTex = TextureHandle.nullHandle;
 
                 // Optional Pass 0: Half-Resolution Volumetric Mist & God Rays (~4x fewer pixels)
                 if (m_MistActive && m_MistHalfRes)
@@ -194,9 +212,10 @@ namespace PhysicalAtmosphere
 
                     mistTex = renderGraph.CreateTexture(mistDesc);
 
-                    using (var builder = renderGraph.AddRasterRenderPass<MistPassData>("PhysicalAtmosphere.VolumetricMistHalfRes", out var mistData, m_MistHalfResSampler))
+                    using (var builder = renderGraph.AddRasterRenderPass<SubPassData>("PhysicalAtmosphere.VolumetricMistHalfRes", out var mistData, m_MistHalfResSampler))
                     {
                         mistData.material = m_Material;
+                        mistData.passIndex = 0;
 
                         builder.UseTexture(resourcesData.cameraDepthTexture, AccessFlags.Read);
                         if (resourcesData.mainShadowsTexture.IsValid())
@@ -205,14 +224,44 @@ namespace PhysicalAtmosphere
                         builder.SetRenderAttachment(mistTex, 0, AccessFlags.Write);
                         builder.SetGlobalTextureAfterPass(mistTex, PropVolumetricMistTex);
 
-                        builder.SetRenderFunc(static (MistPassData data, RasterGraphContext context) =>
+                        builder.SetRenderFunc(static (SubPassData data, RasterGraphContext context) =>
                         {
-                            Blitter.BlitTexture(context.cmd, new Vector4(1f, 1f, 0f, 0f), data.material, 0);
+                            Blitter.BlitTexture(context.cmd, new Vector4(1f, 1f, 0f, 0f), data.material, data.passIndex);
                         });
                     }
                 }
 
-                // Pass 1: Full-Resolution Aerial Perspective + Depth-Aware Bilateral Mist Composite
+                // Optional Pass 2: Quality-Scaled Full 3D Volumetric Clouds (Half or Three-Quarter Res)
+                if (m_VolCloudsActive && m_VolCloudRes != VolumetricCloudResolution.Full)
+                {
+                    float scale = (m_VolCloudRes == VolumetricCloudResolution.ThreeQuarter) ? 0.75f : 0.5f;
+                    var cloudDesc = sourceDesc;
+                    cloudDesc.name = "_PAVolumetricCloudsTex";
+                    cloudDesc.width = Mathf.Max(1, Mathf.RoundToInt(sourceDesc.width * scale));
+                    cloudDesc.height = Mathf.Max(1, Mathf.RoundToInt(sourceDesc.height * scale));
+                    cloudDesc.colorFormat = GraphicsFormat.R16G16B16A16_SFloat;
+                    cloudDesc.clearBuffer = false;
+                    cloudDesc.msaaSamples = MSAASamples.None;
+
+                    cloudsTex = renderGraph.CreateTexture(cloudDesc);
+
+                    using (var builder = renderGraph.AddRasterRenderPass<SubPassData>("PhysicalAtmosphere.VolumetricClouds", out var cloudData, m_VolCloudsSampler))
+                    {
+                        cloudData.material = m_Material;
+                        cloudData.passIndex = 2;
+
+                        builder.UseTexture(resourcesData.cameraDepthTexture, AccessFlags.Read);
+                        builder.SetRenderAttachment(cloudsTex, 0, AccessFlags.Write);
+                        builder.SetGlobalTextureAfterPass(cloudsTex, PropVolumetricCloudsTex);
+
+                        builder.SetRenderFunc(static (SubPassData data, RasterGraphContext context) =>
+                        {
+                            Blitter.BlitTexture(context.cmd, new Vector4(1f, 1f, 0f, 0f), data.material, data.passIndex);
+                        });
+                    }
+                }
+
+                // Pass 1: Full-Resolution Aerial Perspective + Depth-Aware Bilateral Cloud & Mist Composite
                 var destDesc = sourceDesc;
                 destDesc.name = "_PAAerialPerspectiveColor";
                 destDesc.clearBuffer = false;
@@ -227,6 +276,9 @@ namespace PhysicalAtmosphere
 
                     builder.UseTexture(source, AccessFlags.Read);
                     builder.UseTexture(resourcesData.cameraDepthTexture, AccessFlags.Read);
+
+                    if (cloudsTex.IsValid())
+                        builder.UseTexture(cloudsTex, AccessFlags.Read);
 
                     if (mistTex.IsValid())
                         builder.UseTexture(mistTex, AccessFlags.Read);

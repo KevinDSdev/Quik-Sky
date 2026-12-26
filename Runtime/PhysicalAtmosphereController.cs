@@ -36,6 +36,8 @@ namespace PhysicalAtmosphere
         public const int SkyViewLutWidth = 256;
         public const int SkyViewLutHeight = 128;
         public const int CloudNoiseTexSize = 256;
+        public const int CloudNoise3DSize = 128;
+        public const int CloudErosion3DSize = 32;
         public const int MaxCloudLayers = 6;
 
         // Shader property IDs (matching AtmosphereCommon.hlsl)
@@ -62,6 +64,7 @@ namespace PhysicalAtmosphere
         public static readonly int PropCloudLayerWind = Shader.PropertyToID("_PA_CloudLayerWind");
         public static readonly int PropCloudLayerLight = Shader.PropertyToID("_PA_CloudLayerLight");
         public static readonly int PropCloudLayerTint = Shader.PropertyToID("_PA_CloudLayerTint");
+        public static readonly int PropVolCloudQuality = Shader.PropertyToID("_PA_VolCloudQuality");
         public static readonly int PropStarParams = Shader.PropertyToID("_PA_StarParams");
         public static readonly int PropMilkyWayParams = Shader.PropertyToID("_PA_MilkyWayParams");
         public static readonly int PropMoonDirection = Shader.PropertyToID("_PA_MoonDirection");
@@ -72,11 +75,15 @@ namespace PhysicalAtmosphere
         public static readonly int PropMultiScatteringLut = Shader.PropertyToID("_PAMultiScatteringLUT");
         public static readonly int PropSkyViewLut = Shader.PropertyToID("_PASkyViewLUT");
         public static readonly int PropCloudNoiseTex = Shader.PropertyToID("_PACloudNoiseTex");
+        public static readonly int PropCloudNoise3D = Shader.PropertyToID("_PACloudNoise3D");
+        public static readonly int PropCloudErosion3D = Shader.PropertyToID("_PACloudErosion3D");
 
         private static readonly int PropTransmittanceLutRW = Shader.PropertyToID("_PATransmittanceLUT_RW");
         private static readonly int PropMultiScatteringLutRW = Shader.PropertyToID("_PAMultiScatteringLUT_RW");
         private static readonly int PropSkyViewLutRW = Shader.PropertyToID("_PASkyViewLUT_RW");
         private static readonly int PropCloudNoiseTexRW = Shader.PropertyToID("_PACloudNoiseTex_RW");
+        private static readonly int PropCloudNoise3DRW = Shader.PropertyToID("_PACloudNoise3D_RW");
+        private static readonly int PropCloudErosion3DRW = Shader.PropertyToID("_PACloudErosion3D_RW");
         private static readonly int PropNightAirglowColor = Shader.PropertyToID("_NightAirglowColor");
 
         [Header("Profile & Resources")]
@@ -118,20 +125,26 @@ namespace PhysicalAtmosphere
         [Tooltip("Optional realtime Reflection Probe to re-render when atmosphere changes.")]
         public ReflectionProbe realtimeReflectionProbe;
 
-        // Persistent high-precision GPU LUTs & One-Time Seamless Cloud Noise Atlas
+        // Persistent high-precision GPU LUTs & One-Time Seamless Cloud Noise Volumes
         public RenderTexture TransmittanceLUT { get; private set; }
         public RenderTexture MultiScatteringLUT { get; private set; }
         public RenderTexture SkyViewLUT { get; private set; }
         public RenderTexture CloudNoiseTexture { get; private set; }
+        public RenderTexture CloudNoise3DTexture { get; private set; }
+        public RenderTexture CloudErosion3DTexture { get; private set; }
 
         private int m_KernelTransmittance = -1;
         private int m_KernelMultiScattering = -1;
         private int m_KernelSkyView = -1;
         private int m_KernelCloudNoise = -1;
+        private int m_KernelCloudNoise3D = -1;
+        private int m_KernelCloudErosion3D = -1;
 
         private bool m_StaticLutsDirty = true;
         private bool m_SkyViewDirty = true;
         private bool m_CloudNoiseGenerated = false;
+        private bool m_CloudNoise3DGenerated = false;
+        private bool m_CloudErosion3DGenerated = false;
 
         // Preallocated zero-GC arrays for uploading up to 6 altitude-sorted cloud layers
         private readonly List<CloudLayerSettings> m_SortedCloudLayers = new List<CloudLayerSettings>(MaxCloudLayers);
@@ -259,6 +272,8 @@ namespace PhysicalAtmosphere
                 m_KernelMultiScattering = -1;
                 m_KernelSkyView = -1;
                 m_KernelCloudNoise = -1;
+                m_KernelCloudNoise3D = -1;
+                m_KernelCloudErosion3D = -1;
                 return;
             }
 
@@ -266,6 +281,8 @@ namespace PhysicalAtmosphere
             m_KernelMultiScattering = lutComputeShader.FindKernel("ComputeMultiScatteringLUT");
             m_KernelSkyView = lutComputeShader.FindKernel("ComputeSkyViewLUT");
             m_KernelCloudNoise = lutComputeShader.FindKernel("ComputeCloudNoiseTex");
+            m_KernelCloudNoise3D = lutComputeShader.FindKernel("ComputeCloudNoise3D");
+            m_KernelCloudErosion3D = lutComputeShader.FindKernel("ComputeCloudErosion3D");
         }
 
         private void EnsureRenderTextures()
@@ -274,8 +291,7 @@ namespace PhysicalAtmosphere
             MultiScatteringLUT = EnsureLutRT(MultiScatteringLUT, MultiScatterLutSize, MultiScatterLutSize, "PA_MultiScatteringLUT");
             SkyViewLUT = EnsureLutRT(SkyViewLUT, SkyViewLutWidth, SkyViewLutHeight, "PA_SkyViewLUT");
 
-            bool needNewNoise = (CloudNoiseTexture == null || !CloudNoiseTexture.IsCreated());
-            if (needNewNoise)
+            if (CloudNoiseTexture == null || !CloudNoiseTexture.IsCreated())
             {
                 if (CloudNoiseTexture != null)
                     CloudNoiseTexture.Release();
@@ -299,6 +315,62 @@ namespace PhysicalAtmosphere
                 };
                 CloudNoiseTexture.Create();
                 m_CloudNoiseGenerated = false;
+            }
+
+            if (CloudNoise3DTexture == null || !CloudNoise3DTexture.IsCreated() || CloudNoise3DTexture.width != CloudNoise3DSize)
+            {
+                if (CloudNoise3DTexture != null)
+                    CloudNoise3DTexture.Release();
+
+                var desc3D = new RenderTextureDescriptor(CloudNoise3DSize, CloudNoise3DSize)
+                {
+                    dimension = TextureDimension.Tex3D,
+                    volumeDepth = CloudNoise3DSize,
+                    graphicsFormat = GraphicsFormat.R8G8B8A8_UNorm,
+                    depthBufferBits = 0,
+                    msaaSamples = 1,
+                    enableRandomWrite = true,
+                    useMipMap = false,
+                    autoGenerateMips = false,
+                    sRGB = false
+                };
+                CloudNoise3DTexture = new RenderTexture(desc3D)
+                {
+                    name = "PA_CloudNoise3D",
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Repeat,
+                    hideFlags = HideFlags.DontSave
+                };
+                CloudNoise3DTexture.Create();
+                m_CloudNoise3DGenerated = false;
+            }
+
+            if (CloudErosion3DTexture == null || !CloudErosion3DTexture.IsCreated() || CloudErosion3DTexture.width != CloudErosion3DSize)
+            {
+                if (CloudErosion3DTexture != null)
+                    CloudErosion3DTexture.Release();
+
+                var descErosion = new RenderTextureDescriptor(CloudErosion3DSize, CloudErosion3DSize)
+                {
+                    dimension = TextureDimension.Tex3D,
+                    volumeDepth = CloudErosion3DSize,
+                    graphicsFormat = GraphicsFormat.R8G8B8A8_UNorm,
+                    depthBufferBits = 0,
+                    msaaSamples = 1,
+                    enableRandomWrite = true,
+                    useMipMap = false,
+                    autoGenerateMips = false,
+                    sRGB = false
+                };
+                CloudErosion3DTexture = new RenderTexture(descErosion)
+                {
+                    name = "PA_CloudErosion3D",
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Repeat,
+                    hideFlags = HideFlags.DontSave
+                };
+                CloudErosion3DTexture.Create();
+                m_CloudErosion3DGenerated = false;
             }
         }
 
@@ -343,6 +415,12 @@ namespace PhysicalAtmosphere
             ReleaseRT(CloudNoiseTexture);
             CloudNoiseTexture = null;
             m_CloudNoiseGenerated = false;
+            ReleaseRT(CloudNoise3DTexture);
+            CloudNoise3DTexture = null;
+            m_CloudNoise3DGenerated = false;
+            ReleaseRT(CloudErosion3DTexture);
+            CloudErosion3DTexture = null;
+            m_CloudErosion3DGenerated = false;
         }
 
         private static void ReleaseRT(RenderTexture rt)
@@ -416,13 +494,33 @@ namespace PhysicalAtmosphere
                     lutComputeShader.Dispatch(m_KernelCloudNoise, groups, groups, 1);
                     m_CloudNoiseGenerated = true;
                 }
+
+                // Generate seamless 128x128x128 3D Perlin-Worley shape volume ONCE (zero per-frame cost!)
+                if (!m_CloudNoise3DGenerated && CloudNoise3DTexture != null && m_KernelCloudNoise3D >= 0)
+                {
+                    lutComputeShader.SetTexture(m_KernelCloudNoise3D, PropCloudNoise3DRW, CloudNoise3DTexture);
+                    int groups3D = Mathf.CeilToInt(CloudNoise3DSize / 4f);
+                    lutComputeShader.Dispatch(m_KernelCloudNoise3D, groups3D, groups3D, groups3D);
+                    m_CloudNoise3DGenerated = true;
+                }
+
+                // Generate seamless 32x32x32 3D Worley detail erosion volume ONCE (zero per-frame cost!)
+                if (!m_CloudErosion3DGenerated && CloudErosion3DTexture != null && m_KernelCloudErosion3D >= 0)
+                {
+                    lutComputeShader.SetTexture(m_KernelCloudErosion3D, PropCloudErosion3DRW, CloudErosion3DTexture);
+                    int groupsErosion = Mathf.CeilToInt(CloudErosion3DSize / 4f);
+                    lutComputeShader.Dispatch(m_KernelCloudErosion3D, groupsErosion, groupsErosion, groupsErosion);
+                    m_CloudErosion3DGenerated = true;
+                }
             }
 
-            // 5. Bind persistent LUTs & cloud noise atlas globally
+            // 5. Bind persistent LUTs & cloud noise volumes globally
             if (TransmittanceLUT != null) Shader.SetGlobalTexture(PropTransmittanceLut, TransmittanceLUT);
             if (MultiScatteringLUT != null) Shader.SetGlobalTexture(PropMultiScatteringLut, MultiScatteringLUT);
             if (SkyViewLUT != null) Shader.SetGlobalTexture(PropSkyViewLut, SkyViewLUT);
             if (CloudNoiseTexture != null) Shader.SetGlobalTexture(PropCloudNoiseTex, CloudNoiseTexture);
+            if (CloudNoise3DTexture != null) Shader.SetGlobalTexture(PropCloudNoise3D, CloudNoise3DTexture);
+            if (CloudErosion3DTexture != null) Shader.SetGlobalTexture(PropCloudErosion3D, CloudErosion3DTexture);
 
             // 6. Sync skybox material settings & RenderSettings.skybox
             SyncSkyboxMaterial();
@@ -532,10 +630,10 @@ namespace PhysicalAtmosphere
 
         private void UploadCloudLayerUniforms(float windTime)
         {
-            float cloudEnabled = (profile.cloudMode == CloudMode.ProceduralLayered) ? 1.0f : 0.0f;
+            float cloudModeVal = (float)profile.cloudMode;
             m_SortedCloudLayers.Clear();
 
-            if (cloudEnabled >= 0.5f && profile.cloudLayers != null)
+            if (profile.cloudMode != CloudMode.Off && profile.cloudLayers != null)
             {
                 for (int i = 0; i < profile.cloudLayers.Count; i++)
                 {
@@ -558,14 +656,29 @@ namespace PhysicalAtmosphere
                 Vector2 totalOffset = l.seedOffset + windDir * (l.windSpeedKmPerSec * windTime);
                 Color tintLin = l.tint.linear;
 
-                m_CloudGeomArr[i]  = new Vector4(l.altitudeKm, l.thicknessKm, l.scale, (float)l.shapeType);
+                // Resolve per-layer volumetric flag:
+                // - ProceduralLayered -> all shells
+                // - Volumetric3D      -> all volumetric (except Cirrus ice wisps)
+                // - Hybrid            -> respect each layer's own renderMode!
+                bool layerIsVolumetric =
+                    l.shapeType != CloudShapeType.Cirrus &&
+                    (profile.cloudMode == CloudMode.Volumetric3D ||
+                     (profile.cloudMode == CloudMode.Hybrid && l.renderMode == CloudLayerRenderMode.Volumetric3D));
+
+                float encodedShapeFlags = (float)((int)l.shapeType + (layerIsVolumetric ? 16 : 0));
+
+                m_CloudGeomArr[i]  = new Vector4(l.altitudeKm, l.thicknessKm, l.scale, encodedShapeFlags);
                 m_CloudShapeArr[i] = new Vector4(l.coverage, l.density, l.softness, l.detailStrength);
                 m_CloudWindArr[i]  = new Vector4(totalOffset.x, totalOffset.y, l.stretch, windRad);
                 m_CloudLightArr[i] = new Vector4(l.sunLightIntensity, l.ambientIntensity, l.silverLining, l.translucency);
                 m_CloudTintArr[i]  = new Vector4(tintLin.r, tintLin.g, tintLin.b, l.castMistShadows ? 1.0f : 0.0f);
             }
 
-            Shader.SetGlobalVector(PropCloudGlobal, new Vector4(cloudEnabled, activeCount, profile.cloudShadowInMist, 0.0f));
+            profile.GetResolvedVolumetricCloudQuality(out int volSteps, out int volSunSteps, out bool volDetail, out VolumetricCloudResolution volRes);
+            float usesScaledPass = (volRes != VolumetricCloudResolution.Full) ? 1.0f : 0.0f;
+
+            Shader.SetGlobalVector(PropCloudGlobal, new Vector4(cloudModeVal, activeCount, profile.cloudShadowInMist, 0.0f));
+            Shader.SetGlobalVector(PropVolCloudQuality, new Vector4(volSteps, volSunSteps, volDetail ? 1.0f : 0.0f, usesScaledPass));
             Shader.SetGlobalVectorArray(PropCloudLayerGeom, m_CloudGeomArr);
             Shader.SetGlobalVectorArray(PropCloudLayerShape, m_CloudShapeArr);
             Shader.SetGlobalVectorArray(PropCloudLayerWind, m_CloudWindArr);

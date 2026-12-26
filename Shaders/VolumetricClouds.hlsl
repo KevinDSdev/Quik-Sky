@@ -1,0 +1,650 @@
+#ifndef PHYSICAL_ATMOSPHERE_VOLUMETRIC_CLOUDS_HLSL
+#define PHYSICAL_ATMOSPHERE_VOLUMETRIC_CLOUDS_HLSL
+
+// ============================================================================
+// Physical Atmosphere - Stackable Full 3D Volumetric Clouds
+// Built on true isotropic 3D Perlin-Worley + 3D Worley erosion architecture
+// (Schneider / Hillaire volumetric cloud model):
+// - Dual precomputed seamless 3D volumes:
+//     _PACloudNoise3D   (128^3: R=Perlin-Worley, GBA=3-octave 3D Worley)
+//     _PACloudErosion3D ( 32^3: RGB=3-octave high-freq 3D Worley, A=3D curl)
+// - Stackable up to 6 altitude-sorted cloud layers across all 5 morphologies
+//   (Cumulus, Stratocumulus, Stratus, Altocumulus, Cirrus)
+// - True isotropic world-space 3D lobes (towering domes, vertical walls,
+//   crisp cauliflower tufts, massive 3D parallax & true 3D fly-through!)
+// - Short-step geometric sun-marching WITH 3D detail erosion on near taps so
+//   every cauliflower lobe casts crisp 3D shadows onto neighboring bumps
+// - 4-octave Oz/Hillaire multi-scattering + dual-lobe HG + Beer-Powder effect
+// - Upward sky ambient occlusion + subtle ground bounce + night moonlight
+// - Distance-adaptive raymarching (crisp overhead detail + 110 km horizon reach)
+// - Exact scene-depth intersection (mountains/structures poke inside clouds)
+// ============================================================================
+
+Texture3D<float4> _PACloudNoise3D;
+Texture3D<float4> _PACloudErosion3D;
+
+// x: raymarchSteps (16..96), y: sunSteps (3..8), z: detailErosionEnabled (0/1), w: scaledResFlag (1 = bilateral upsample)
+float4 _PA_VolCloudQuality;
+
+float PA_CloudRemap(float v, float lo, float hi)
+{
+    return saturate((v - lo) / max(1e-4, hi - lo));
+}
+
+// ============================================================================
+// Exact Cancellation-Free Ray Intersection with Curved Spherical Slab
+// Supports camera below, INSIDE, or above any cloud layer cleanly!
+// ============================================================================
+bool PA_RaySphereSlabInterval(
+    float bottomRadius,
+    float camAltKm,
+    float slabBottomKm,
+    float slabTopKm,
+    float viewDirY,
+    out float tEnter,
+    out float tExit)
+{
+    tEnter = -1.0;
+    tExit = -1.0;
+
+    float r0 = bottomRadius + camAltKm;
+    float b = r0 * viewDirY;
+
+    float dhBot = slabBottomKm - camAltKm;
+    float negCBot = dhBot * (2.0 * r0 + dhBot);
+    float discBot = b * b + negCBot;
+
+    float dhTop = slabTopKm - camAltKm;
+    float negCTop = dhTop * (2.0 * r0 + dhTop);
+    float discTop = b * b + negCTop;
+
+    if (discTop < 0.0)
+        return false;
+
+    float sqrtTop = sqrt(discTop);
+
+    if (camAltKm < slabBottomKm)
+    {
+        if (viewDirY <= -0.025 || discBot < 0.0)
+            return false;
+
+        float sqrtBot = sqrt(discBot);
+        tEnter = (b >= 0.0) ? (negCBot / max(1e-5, sqrtBot + b)) : (sqrtBot - b);
+        tExit  = (b >= 0.0) ? (negCTop / max(1e-5, sqrtTop + b)) : (sqrtTop - b);
+        return (tExit > tEnter && tEnter >= 0.0);
+    }
+    else if (camAltKm <= slabTopKm)
+    {
+        tEnter = 0.0;
+        if (viewDirY < 0.0 && discBot >= 0.0)
+        {
+            float sqrtBot = sqrt(discBot);
+            tExit = (-negCBot) / max(1e-5, -b + sqrtBot);
+        }
+        else
+        {
+            tExit = (b >= 0.0) ? (negCTop / max(1e-5, sqrtTop + b)) : (sqrtTop - b);
+        }
+        return (tExit > 0.001);
+    }
+    else
+    {
+        if (b >= 0.0)
+            return false;
+
+        tEnter = (-negCTop) / max(1e-5, -b + sqrtTop);
+        if (discBot >= 0.0)
+        {
+            float sqrtBot = sqrt(discBot);
+            tExit = (-negCBot) / max(1e-5, -b + sqrtBot);
+        }
+        else
+        {
+            tExit = -b + sqrtTop;
+        }
+        return (tExit > tEnter && tEnter >= 0.0);
+    }
+}
+
+// ============================================================================
+// True Isotropic 3D Volumetric Cloud Density Field (Schneider / Hillaire Model)
+// Evaluates regional weather envelope -> 128^3 3D Perlin-Worley domes ->
+// vertical morphology gradient -> 32^3 3D high-freq Worley cauliflower erosion.
+// ============================================================================
+float SampleVolumetricCloudDensity3D(
+    float3 samplePosKm,
+    float altitudeKm,
+    float thicknessKm,
+    float h,
+    int shapeType,
+    float coverage,
+    float softness,
+    float macroScale,
+    float detailStrength,
+    float2 windOffsetKm,
+    float stretch,
+    float windAngleRad,
+    bool doDetailErosion)
+{
+    if (coverage <= 0.001 || h <= 0.0 || h >= 1.0)
+        return 0.0;
+
+    // Align horizontal coordinates to wind direction & apply natural vertical wind shear
+    float2 localXZ = PA_Rotate2D(samplePosKm.xz - windOffsetKm, -windAngleRad);
+    float safeStretch = clamp(stretch, 0.2, 5.0);
+    float2 stretchedXZ = float2(localXZ.x / safeStretch, localXZ.y * safeStretch);
+    stretchedXZ += float2(0.28, 0.06) * (h * thicknessKm);
+
+    // 1. Multi-scale NON-REPEATING regional weather envelope (2 rotated octaves at irrational ratio + warp!)
+    //    Eliminates rectilinear grid rows across 150+ km AND carves genuine open blue-sky valleys between clusters!
+    float2 wUV0 = stretchedXZ * (0.0115 * macroScale);
+    float4 w0 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, wUV0, 0);
+    float2 wWarp = (w0.ga - 0.5) * 0.26;
+    float2 wUV1 = mul(PA_LAYER_ROT, wUV0 + wWarp) * 2.137 + float2(0.37, 0.61);
+    float4 w1 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, wUV1, 0);
+
+    float weatherCov = saturate(w0.r * 0.58 + w1.r * 0.42);
+    float towerPotential = saturate(w0.g * 0.55 + w1.b * 0.45);
+
+    // Quick weather-based vertical height gradient & genuine clear-sky carving per cloud morphology
+    float heightGrad;
+    float verticalFreqScale;
+    float regionalCov;
+
+    if (shapeType == PA_CLOUD_SHAPE_CUMULUS)
+    {
+        // Classic towering Cumulus: crisp flat condensation base, bulging belly, towering rounded domes!
+        float topHeight = lerp(0.38, 1.0, smoothstep(0.20, 0.86, towerPotential * 0.78 + coverage * 0.28));
+        float botGrad = smoothstep(0.0, 0.09, h);
+        float topGrad = smoothstep(topHeight, max(0.12, topHeight * 0.34), h);
+        heightGrad = botGrad * topGrad;
+        verticalFreqScale = 0.85;
+
+        // Genuine clear-sky openings at mid coverage (no wall-to-wall carpet!) merging into overcast near 1.0
+        float covLo = lerp(0.76, 0.0, saturate(coverage));
+        float covHi = lerp(0.98, 0.26, saturate(coverage));
+        float primaryCluster = smoothstep(covLo, covHi, weatherCov);
+        float secondaryPuffs = smoothstep(covLo - 0.05, covHi + 0.10, saturate(weatherCov * 0.65 + w1.g * 0.42));
+        regionalCov = saturate(max(primaryCluster, secondaryPuffs * 0.82));
+    }
+    else if (shapeType == PA_CLOUD_SHAPE_STRATOCUMULUS)
+    {
+        // Sweeping organic horizontal cloud banks with rolling 3D billows
+        float2 bankUV = float2(wUV0.x * 0.65, wUV0.y * 1.45) + (w1.ra - 0.5) * 0.16;
+        float wb = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, bankUV, 0).r;
+        float bankSig = saturate(wb * 0.62 + w1.r * 0.38);
+        float topHeight = lerp(0.52, 0.96, bankSig);
+        heightGrad = smoothstep(0.0, 0.14, h) * smoothstep(topHeight, max(0.18, topHeight * 0.45), h);
+        verticalFreqScale = 1.12;
+
+        float covLo = lerp(0.74, 0.0, saturate(coverage));
+        float covHi = lerp(0.96, 0.28, saturate(coverage));
+        regionalCov = smoothstep(covLo, covHi, bankSig);
+    }
+    else if (shapeType == PA_CLOUD_SHAPE_STRATUS)
+    {
+        // Dense brooding overcast deck with rolling 3D underside
+        heightGrad = smoothstep(0.0, 0.12, h) * smoothstep(1.0, 0.62, h);
+        verticalFreqScale = 1.25;
+        float covLo = lerp(0.68, 0.0, saturate(coverage));
+        float covHi = lerp(0.94, 0.22, saturate(coverage));
+        regionalCov = smoothstep(covLo, covHi, saturate(weatherCov * 0.72 + 0.18));
+    }
+    else // PA_CLOUD_SHAPE_ALTOCUMULUS
+    {
+        // High-altitude dappled 3D cellular puff flocks
+        float patchMask = smoothstep(0.28, 0.76, weatherCov);
+        heightGrad = smoothstep(0.0, 0.18, h) * smoothstep(1.0, 0.48, h);
+        verticalFreqScale = 1.30;
+        float covLo = lerp(0.72, 0.0, saturate(coverage));
+        float covHi = lerp(0.95, 0.30, saturate(coverage));
+        regionalCov = saturate(patchMask * smoothstep(covLo, covHi, saturate(w1.g * 0.65 + weatherCov * 0.35)));
+    }
+
+    if (heightGrad <= 0.001 || regionalCov <= 0.001)
+        return 0.0;
+
+    // 2. TRUE ISOTROPIC WORLD-SPACE 3D SHAPE VOLUME (_PACloudNoise3D, 128^3) WITH NON-REPEATING DOMAIN WARP!
+    //    1 full 3D tile ≈ 11.8 km in X, Y, Z, smoothly warped +/- 6 km by the 90 km rotated weather field
+    //    + vertical slice jitter so NO grid rows or repeating cloud silhouettes can EVER line up!
+    float shapeFreq = 0.085 * macroScale;
+    float2 shapeWarpKm = ((w0.gb - 0.5) * 6.8 + (w1.ra - 0.5) * 3.4) / max(0.25, macroScale);
+    float2 warpedXZ = stretchedXZ + shapeWarpKm;
+    float localYKm = samplePosKm.y - altitudeKm;
+    float ySliceJitter = (w1.b - 0.5) * 0.38;
+
+    float3 shapeUVW = float3(
+        warpedXZ.x * shapeFreq,
+        localYKm * shapeFreq * verticalFreqScale + ySliceJitter,
+        warpedXZ.y * shapeFreq
+    );
+
+    float4 shapeTex = _PACloudNoise3D.SampleLevel(sampler_LinearRepeat, shapeUVW, 0);
+    float lowFreqFBM = shapeTex.g * 0.625 + shapeTex.b * 0.250 + shapeTex.a * 0.125;
+
+    // Schneider / HDRP convex cauliflower base shape:
+    // High Perlin-Worley + 3-octave 3D Worley FBM positively pushes out bold spherical domes!
+    float baseShape = PA_CloudRemap(shapeTex.r * 0.70 + lowFreqFBM * 0.40, 0.16, 0.96);
+    baseShape = saturate(baseShape * heightGrad);
+
+    // Apply regional coverage mask (crisp solid cores with clean sky breaks!)
+    float covThreshold = 1.0 - regionalCov;
+    float baseCloud = PA_CloudRemap(baseShape, covThreshold * 0.88, min(1.0, covThreshold * 0.88 + lerp(0.20, 0.52, softness)));
+    baseCloud *= saturate(regionalCov * 1.20);
+
+    if (baseCloud <= 0.001)
+        return 0.0;
+
+    // 3. TRUE 3D HIGH-FREQUENCY WORLEY EROSION (_PACloudErosion3D, 32^3)!
+    //    Rotated + warped erosion coordinates carve crisp, organic cauliflower cotton tufts with zero tiling!
+    if (doDetailErosion && detailStrength > 0.001)
+    {
+        float2 rotErosionXZ = mul(PA_LAYER_ROT, warpedXZ);
+        float3 erosionUVW = float3(
+            rotErosionXZ.x * (shapeFreq * 4.25),
+            localYKm * (shapeFreq * 4.25 * verticalFreqScale) - h * 0.18,
+            rotErosionXZ.y * (shapeFreq * 4.25)
+        );
+        float4 erosionTex = _PACloudErosion3D.SampleLevel(sampler_LinearRepeat, erosionUVW, 0);
+
+        // Subtle 3D curl turbulence displaces detail wisps organically
+        float3 curlShift = (erosionTex.aaa - 0.5) * 0.10;
+        erosionTex = _PACloudErosion3D.SampleLevel(sampler_LinearRepeat, erosionUVW + curlShift, 0);
+
+        float highFreqFBM = erosionTex.r * 0.625 + erosionTex.g * 0.250 + erosionTex.b * 0.125;
+
+        // Wispy shredded cloud undersides (low h) -> crisp bubbly cauliflower domes (mid/upper h)!
+        float highFreqMod = lerp(highFreqFBM, 1.0 - highFreqFBM, saturate(h * 2.4));
+
+        // Erode outer shell strongly while preserving dense opaque cloud cores
+        float erosionWeight = lerp(0.18, 0.58, detailStrength) * lerp(1.0, 0.52, softness);
+        baseCloud = PA_CloudRemap(baseCloud, highFreqMod * erosionWeight, 1.0);
+    }
+
+    // Crisp density shaping: soft clouds stay feathery, low-softness cumulus stays bold & cotton-like!
+    return saturate(pow(baseCloud, lerp(0.75, 1.35, softness)));
+}
+
+// Short geometric sun-march distances (fraction of thicknessKm):
+// First 2-3 taps are 30-150m to capture crisp 3D cauliflower lobe self-shadowing;
+// outer taps reach 0.6-2.4x thickness to capture deep whole-cloud storm shadows!
+static const float PA_SUN_MARCH_OFFSETS[8] = { 0.025, 0.068, 0.145, 0.280, 0.520, 0.900, 1.480, 2.350 };
+
+// ============================================================================
+// Main Stackable Full 3D Volumetric Cloud Raymarcher
+// ============================================================================
+PACloudResult EvaluateVolumetricClouds3D(
+    float3 camPosWS,
+    float3 viewDir,
+    float sceneDistMeters,
+    bool isSky,
+    PAAtmosphereParams p,
+    Texture2D<float4> transLUT,
+    Texture2D<float4> msLUT,
+    SamplerState linearClampSamp,
+    float2 screenPixelPos)
+{
+    PACloudResult outRes;
+    outRes.luminance = float3(0.0, 0.0, 0.0);
+    outRes.transmittance = 1.0;
+
+    int layerCount = clamp((int)round(_PA_CloudGlobal.y), 0, PA_MAX_CLOUD_LAYERS);
+    if (_PA_CloudGlobal.x < 1.5 || layerCount <= 0)
+        return outRes;
+
+    float camAltKm = max(0.001, p.cameraAltitude + max(0.0, camPosWS.y) * p.worldMetersToKm * 0.001);
+    float3 localOriginKm = float3(0.0, p.bottomRadius + camAltKm, 0.0);
+    float2 camHorizKm = camPosWS.xz * (p.worldMetersToKm * 0.001);
+
+    float maxSceneDistKm = isSky ? 220.0 : (sceneDistMeters * p.worldMetersToKm * 0.001);
+
+    int baseSteps = clamp((int)round(_PA_VolCloudQuality.x), 16, 96);
+    int sunSteps  = clamp((int)round(_PA_VolCloudQuality.y), 3, 8);
+    bool useDetail = (_PA_VolCloudQuality.z >= 0.5);
+
+    float cosTheta = dot(viewDir, p.sunDirection);
+    float phaseSoft = lerp(1.0 / (4.0 * PI), CornetteShanksPhase(cosTheta, 0.32), 0.5);
+    float3 rayleighNorm = p.rayleighScattering / max(1e-5, p.rayleighScattering.x + p.rayleighScattering.y + p.rayleighScattering.z);
+    float sunSinSafe = max(0.15, abs(p.sunDirection.y));
+    float2 sunDirH = (length(p.sunDirection.xz) > 1e-4) ? normalize(p.sunDirection.xz) : float2(1.0, 0.0);
+    float jitter = PA_InterleavedGradientNoise(screenPixelPos);
+
+    // Gracefully budget per-layer steps ONLY across layers actually using 3D raymarching
+    // (Layered Shell layers inside Hybrid mode are super cheap and don't reduce volumetric step count!)
+    int volLayerCount = 0;
+    [loop]
+    for (int c = 0; c < layerCount; ++c)
+    {
+        int cFlags = (int)round(_PA_CloudLayerGeom[c].w);
+        if (cFlags >= 16 && (cFlags & 15) != PA_CLOUD_SHAPE_CIRRUS)
+            volLayerCount++;
+    }
+    int stepsPerLayer = (volLayerCount > 1)
+        ? max(24, (int)round((float)baseSteps / lerp(1.0, (float)volLayerCount, 0.42)))
+        : baseSteps;
+
+    float3 totalLuminance = float3(0.0, 0.0, 0.0);
+    float totalTransmittance = 1.0;
+
+    // Reverse iteration when flying above stacked clouds and looking downward (exact front-to-back!)
+    bool reverseOrder = (viewDir.y < 0.0 && camAltKm > _PA_CloudLayerGeom[0].x);
+
+    [loop]
+    for (int iter = 0; iter < layerCount; ++iter)
+    {
+        if (totalTransmittance < 0.01)
+            break;
+
+        int idx = reverseOrder ? (layerCount - 1 - iter) : iter;
+
+        float4 geom  = _PA_CloudLayerGeom[idx];
+        float4 shape = _PA_CloudLayerShape[idx];
+        float4 wind  = _PA_CloudLayerWind[idx];
+        float4 light = _PA_CloudLayerLight[idx];
+        float4 tint  = _PA_CloudLayerTint[idx];
+
+        float altitudeKm     = max(0.25, geom.x);
+        float thicknessKm    = max(0.25, geom.y);
+        float macroScale     = max(0.05, geom.z);
+        int   geomFlags      = (int)round(geom.w);
+        int   shapeType      = geomFlags & 15;
+        bool  isVolumetric   = (geomFlags >= 16) && (shapeType != PA_CLOUD_SHAPE_CIRRUS);
+
+        float coverage       = saturate(shape.x);
+        float densityScale   = max(0.0, shape.y);
+        float softness       = clamp(shape.z, 0.05, 1.0);
+        float detailStrength = saturate(shape.w);
+
+        if (coverage <= 0.001 || densityScale <= 0.001)
+            continue;
+
+        // --------------------------------------------------------------------
+        // Fast Layered Shell Layer (Hybrid Mode or Cirrus Ice Veil)
+        // Composites seamlessly at its exact physical altitude between 3D layers!
+        // --------------------------------------------------------------------
+        if (!isVolumetric)
+        {
+            float3 shellLum;
+            float shellAlphaVis;
+            if (EvaluateSingleLayeredCloudShell(
+                idx, localOriginKm, camHorizKm, camAltKm, viewDir, maxSceneDistKm,
+                cosTheta, phaseSoft, rayleighNorm, sunSinSafe, sunDirH,
+                p, transLUT, msLUT, linearClampSamp, shellLum, shellAlphaVis))
+            {
+                totalLuminance += totalTransmittance * shellLum;
+                totalTransmittance *= (1.0 - shellAlphaVis);
+            }
+            continue;
+        }
+
+        float sunIntensity = max(0.0, light.x);
+        float ambIntensity = max(0.0, light.y);
+        float silverLining = max(0.0, light.z);
+        float translucency = max(0.0, light.w);
+        float3 cloudTint   = saturate(tint.xyz);
+
+        // --------------------------------------------------------------------
+        // True 3D Volumetric Raymarching across Curved Slab [altitude .. altitude + thickness]
+        // --------------------------------------------------------------------
+        float slabTopKm = altitudeKm + thicknessKm;
+        float tEnter, tExit;
+        if (!PA_RaySphereSlabInterval(p.bottomRadius, camAltKm, altitudeKm, slabTopKm, viewDir.y, tEnter, tExit))
+            continue;
+
+        if (tEnter >= maxSceneDistKm)
+            continue;
+        tExit = min(tExit, maxSceneDistKm);
+
+        // Reach far toward the horizon (up to 110 km) with distance-adaptive step sizing!
+        float maxRayDist = min(tExit, tEnter + 110.0);
+        float marchSpan = maxRayDist - tEnter;
+        if (marchSpan <= 0.005)
+            continue;
+
+        float horizonFade = (camAltKm < altitudeKm) ? smoothstep(0.002, 0.06, viewDir.y) : 1.0;
+        if (horizonFade <= 0.001)
+            continue;
+
+        // Precompute atmospheric lighting at the curved slab midpoint
+        float tMid = tEnter + min(marchSpan, 35.0) * 0.5;
+        float3 midLocalKm = localOriginKm + viewDir * tMid;
+        float midHeight = length(midLocalKm);
+        float3 midUp = midLocalKm / max(1e-5, midHeight);
+        float sunZenith = dot(p.sunDirection, midUp);
+
+        float altActual = max(0.01, midHeight - p.bottomRadius);
+        float horizonCos = -sqrt(altActual * (2.0 * p.bottomRadius + altActual)) / max(1.0, midHeight);
+        float termFade = smoothstep(horizonCos - 0.025, horizonCos + 0.025, sunZenith);
+
+        float3 transToSun = SampleTransmittanceLUT(transLUT, linearClampSamp, p, midHeight, max(sunZenith, -0.04));
+        float3 multiScatter = SampleMultiScatteringLUT(msLUT, linearClampSamp, p, midHeight, sunZenith);
+        float daySkyFactor = smoothstep(-0.12, 0.18, sunZenith);
+
+        // Rich physical sunlight + crisp sky-blue ambient + subtle warm ground bounce!
+        float3 sunBaseColor = transToSun * p.sunIrradiance * termFade * sunIntensity;
+        float3 skyTopColor  = (multiScatter * p.multiScatteringStrength * 0.85 + rayleighNorm * 0.075 * daySkyFactor) * p.sunIrradiance * ambIntensity;
+        float3 groundBounce = p.groundAlbedo * transToSun * p.sunIrradiance * saturate(sunZenith) * termFade * 0.14 * ambIntensity;
+
+        // Precompute 4-octave dual-lobe Henyey-Greenstein phase weights (depends only on view-sun angle!)
+        float msAtten = 0.45;
+        float msContrib = lerp(0.46, 0.66, saturate(translucency * 0.55));
+        float msEcc = 0.52;
+        float silverMix = lerp(0.55, 0.80, saturate(silverLining * 0.5));
+
+        float phaseOct[4];
+        float cPow = 1.0;
+        [unroll]
+        for (int po = 0; po < 4; ++po)
+        {
+            float pFwd = CornetteShanksPhase(cosTheta, clamp(0.78 * cPow, -0.95, 0.95));
+            float pBck = CornetteShanksPhase(cosTheta, clamp(-0.28 * cPow, -0.95, 0.95));
+            phaseOct[po] = lerp(pBck, pFwd, silverMix);
+            cPow *= msEcc;
+        }
+
+        // Precompute night moonlight base for this volumetric layer
+        float3 moonBaseColor = float3(0.0, 0.0, 0.0);
+        if (_PA_MoonParams.x >= 0.5 && _PA_MoonParams.z > 0.001)
+        {
+            float3 moonDir = normalize(_PA_MoonDirection.xyz + float3(0.0, 1e-6, 0.0));
+            float moonZenith = dot(moonDir, midUp);
+            float moonFade = smoothstep(-0.04, 0.04, moonZenith);
+            if (moonFade > 0.001)
+            {
+                float3 transMoon = SampleTransmittanceLUT(transLUT, linearClampSamp, p, midHeight, max(moonZenith, 0.002));
+                float cosMoon = dot(viewDir, moonDir);
+                float moonPhase = CornetteShanksPhase(cosMoon, 0.78) * (0.30 * silverLining) + 0.09;
+                moonBaseColor = transMoon * saturate(_PA_MoonColor.xyz) * (0.05 + 0.95 * saturate(_PA_MoonColor.w))
+                    * _PA_MoonParams.z * moonFade * moonPhase * 0.42;
+            }
+        }
+
+        bool hasUpperLayer = (idx + 1 < layerCount);
+
+        // Distance-adaptive step sizing: tight steps overhead/midground, gently expanding toward distant horizon!
+        float linearDt = marchSpan / (float)stepsPerLayer;
+        float baseDt = clamp(linearDt * 0.72, 0.035, 1.85);
+        float t = tEnter + jitter * baseDt;
+
+        float3 layerAccum = float3(0.0, 0.0, 0.0);
+        float layerTrans = 1.0;
+        float firstHitT = -1.0;
+        bool inCloud = false;
+
+        // Extinction coefficient tuned for crisp, solid, cotton-like volumetric clouds (24 km^-1 at density = 1.0)
+        float extinctionScale = densityScale * 24.0;
+        float sunExtinctionScale = densityScale * 18.0;
+
+        // Primary 3D Volumetric Raymarch Loop with 2x empty-space skipping + back-up refinement
+        [loop]
+        for (int s = 0; s < stepsPerLayer; ++s)
+        {
+            if (t >= maxRayDist || layerTrans < 0.01)
+                break;
+
+            // Gentle geometric step growth with distance keeps overhead puffs crisp while reaching 110 km!
+            float distGrow = 1.0 + max(0.0, t - tEnter) * 0.022;
+            float dt = min(baseDt * distGrow, max(0.03, maxRayDist - t));
+
+            float3 localPosKm = localOriginKm + viewDir * t;
+            float sampleAlt = length(localPosKm) - p.bottomRadius;
+            float h = saturate((sampleAlt - altitudeKm) / thicknessKm);
+            float3 worldSampleKm = float3(camHorizKm.x + localPosKm.x, sampleAlt, camHorizKm.y + localPosKm.z);
+
+            // Fast coarse macro density check (zero detail texture or sun-marching in empty sky!)
+            float coarseDens = SampleVolumetricCloudDensity3D(
+                worldSampleKm, altitudeKm, thicknessKm, h, shapeType,
+                coverage, softness, macroScale, detailStrength,
+                wind.xy, wind.z, wind.w, false
+            ) * horizonFade;
+
+            if (coarseDens <= 0.001)
+            {
+                inCloud = false;
+                t += dt * 1.85;
+                continue;
+            }
+
+            // On entering a cloud from an empty stride, back up to capture razor-sharp cauliflower surface!
+            if (!inCloud && s > 0)
+            {
+                t = max(tEnter, t - dt * 0.85);
+                localPosKm = localOriginKm + viewDir * t;
+                sampleAlt = length(localPosKm) - p.bottomRadius;
+                h = saturate((sampleAlt - altitudeKm) / thicknessKm);
+                worldSampleKm = float3(camHorizKm.x + localPosKm.x, sampleAlt, camHorizKm.y + localPosKm.z);
+            }
+            inCloud = true;
+
+            // Full 3D detail erosion evaluation (automatically skips detail beyond 70 km where sub-pixel!)
+            bool doStepDetail = useDetail && (t < 70.0);
+            float dens = doStepDetail
+                ? SampleVolumetricCloudDensity3D(
+                    worldSampleKm, altitudeKm, thicknessKm, h, shapeType,
+                    coverage, softness, macroScale, detailStrength,
+                    wind.xy, wind.z, wind.w, true) * horizonFade
+                : coarseDens;
+
+            if (dens > 0.001)
+            {
+                if (firstHitT < 0.0)
+                    firstHitT = t;
+
+                // ------------------------------------------------------------
+                // HDRP-Style Short-Step Geometric Sun-Marching!
+                // First 2 taps include 3D detail erosion so EVERY cauliflower
+                // lobe casts a crisp 3D shadow into neighboring crevices!
+                // ------------------------------------------------------------
+                float sunOD = 0.0;
+                float prevOff = 0.0;
+                [loop]
+                for (int ls = 0; ls < sunSteps; ++ls)
+                {
+                    float curOff = PA_SUN_MARCH_OFFSETS[ls] * thicknessKm;
+                    float segLen = max(0.015, curOff - prevOff);
+                    float sampleOff = prevOff + segLen * 0.65;
+                    prevOff = curOff;
+
+                    float3 sunPosKm = worldSampleKm + p.sunDirection * sampleOff;
+                    float sunH = (sunPosKm.y - altitudeKm) / thicknessKm;
+                    if (sunH >= 1.0 || sunH <= 0.0)
+                        break;
+
+                    bool sunDetail = doStepDetail && (ls < 2);
+                    float sd = SampleVolumetricCloudDensity3D(
+                        sunPosKm, altitudeKm, thicknessKm, sunH, shapeType,
+                        coverage, softness, macroScale, detailStrength,
+                        wind.xy, wind.z, wind.w, sunDetail
+                    );
+                    sunOD += sd * segLen;
+                }
+
+                // Inter-layer cloud-on-cloud shadowing from upper stacked decks!
+                if (hasUpperLayer && p.sunDirection.y > 0.05)
+                {
+                    float4 uGeom  = _PA_CloudLayerGeom[idx + 1];
+                    float4 uShape = _PA_CloudLayerShape[idx + 1];
+                    float4 uWind  = _PA_CloudLayerWind[idx + 1];
+                    float dhUpper = max(0.0, uGeom.x - sampleAlt);
+                    float2 projXZ = worldSampleKm.xz + p.sunDirection.xz * (dhUpper / max(0.15, p.sunDirection.y));
+                    float uDens = SampleCloudLayerDensity(
+                        projXZ, ((int)round(uGeom.w)) & 15, saturate(uShape.x), clamp(uShape.z, 0.05, 1.0),
+                        max(0.05, uGeom.z), saturate(uShape.w), uWind.xy, uWind.z, uWind.w, false
+                    );
+                    sunOD += uDens * max(0.0, uShape.y) * 0.35;
+                }
+
+                float tauSun = sunOD * sunExtinctionScale;
+
+                // ------------------------------------------------------------
+                // 4-Octave Multi-Scattering (Oz Volumes / Hillaire) + Beer-Powder
+                // ------------------------------------------------------------
+                float directScatter = 0.0;
+                float aPow = 1.0;
+                float bPow = 1.0;
+                [unroll]
+                for (int oct = 0; oct < 4; ++oct)
+                {
+                    directScatter += bPow * phaseOct[oct] * exp(-tauSun * aPow);
+                    aPow *= msAtten;
+                    bPow *= msContrib;
+                }
+
+                // Beer-Powder dark-edge sculpting (enhances crisp cauliflower crevice depth!)
+                float powder = 1.0 - exp(-tauSun * 2.0);
+                float powderMix = lerp(lerp(0.65, 1.0, powder), 1.0, saturate(cosTheta * 0.5 + 0.5));
+                directScatter *= powderMix * 1.45;
+
+                // ------------------------------------------------------------
+                // Local Upward Sky Ambient Occlusion + Subtle Ground Bounce!
+                // ------------------------------------------------------------
+                float ambProbeH = saturate(h + 0.16);
+                float ambProbeDens = (ambProbeH < 0.99)
+                    ? SampleVolumetricCloudDensity3D(
+                        worldSampleKm + float3(0.0, thicknessKm * 0.16, 0.0),
+                        altitudeKm, thicknessKm, ambProbeH, shapeType,
+                        coverage, softness, macroScale, detailStrength,
+                        wind.xy, wind.z, wind.w, false)
+                    : 0.0;
+
+                float ambVis = exp(-ambProbeDens * densityScale * 2.4);
+                float heightAO = lerp(0.24, 1.05, pow(h, 0.55));
+                float3 ambientLit = skyTopColor * (heightAO * lerp(0.45, 1.0, ambVis))
+                                  + groundBounce * lerp(1.0, 0.15, h);
+
+                float3 moonLit = moonBaseColor * lerp(1.0, 0.32, saturate(tauSun * 0.35));
+                float3 stepLighting = (sunBaseColor * directScatter + ambientLit + moonLit) * cloudTint;
+
+                // Exact energy-conserving analytical integration across step [t, t + dt]
+                float sigmaT = dens * extinctionScale;
+                float stepTrans = exp(-sigmaT * dt);
+                float3 stepInt = stepLighting * (1.0 - stepTrans);
+
+                layerAccum += layerTrans * stepInt;
+                layerTrans *= stepTrans;
+            }
+
+            t += dt;
+        }
+
+        float layerAlpha = 1.0 - layerTrans;
+        if (layerAlpha > 0.0005)
+        {
+            // Physical atmospheric aerial-perspective haze dissolving distant horizon clouds into sky
+            float hitDistKm = (firstHitT > 0.0) ? firstHitT : tEnter;
+            float avgAltKm = (camAltKm + altitudeKm + thicknessKm * 0.35) * 0.5;
+            PAMediumSample fgMedium = SampleMedium(avgAltKm, p);
+            float3 fgTrans = exp(-fgMedium.extinction * min(hitDistKm, 160.0) * 0.52);
+            float fgVis = saturate(dot(fgTrans, float3(0.3333, 0.3333, 0.3334)));
+
+            totalLuminance += totalTransmittance * layerAccum * fgTrans;
+            totalTransmittance *= (1.0 - layerAlpha * fgVis);
+        }
+    }
+
+    outRes.luminance = totalLuminance;
+    outRes.transmittance = saturate(totalTransmittance);
+    return outRes;
+}
+
+#endif // PHYSICAL_ATMOSPHERE_VOLUMETRIC_CLOUDS_HLSL

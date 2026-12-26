@@ -88,9 +88,9 @@ Shader "PhysicalAtmosphere/AerialPerspective"
         }
 
         // ====================================================================
-        // Pass 1: Full-Resolution Aerial Perspective + Mist Composite
-        // Uses 4-tap depth-aware bilateral upsample when half-res mist is active
-        // (eliminating silhouette haloing while smoothing 16-step jitter).
+        // Pass 1: Full-Resolution Aerial Perspective + Volumetric Clouds + Fog Composite
+        // Uses 4-tap depth-aware bilateral upsampling for scaled volumetric passes
+        // to keep silhouettes razor-sharp while smoothing raymarch jitter.
         // ====================================================================
         Pass
         {
@@ -109,11 +109,14 @@ Shader "PhysicalAtmosphere/AerialPerspective"
             #include "AtmosphereCommon.hlsl"
             #include "ProceduralClouds.hlsl"
             #include "VolumetricMist.hlsl"
+            #include "VolumetricClouds.hlsl"
 
             Texture2D<float4> _PATransmittanceLUT;
             Texture2D<float4> _PAMultiScatteringLUT;
             TEXTURE2D_X(_PAVolumetricMistTex);
             float4 _PAVolumetricMistTex_TexelSize;
+            TEXTURE2D_X(_PAVolumetricCloudsTex);
+            float4 _PAVolumetricCloudsTex_TexelSize;
 
             float GetLinearDepthSafe(float rawDepth, out bool isSky)
             {
@@ -125,12 +128,12 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                 return isSky ? 100000.0 : LinearEyeDepth(rawDepth, _ZBufferParams);
             }
 
-            float4 SampleMistBilateral(float2 screenUV, float centerDepth, bool centerIsSky)
+            float4 SampleVolumetricBilateral(TEXTURE2D_X_PARAM(volTex, volSamp), float4 volTexelSize, float2 screenUV, float centerDepth, bool centerIsSky)
             {
-                float2 halfRes = _PAVolumetricMistTex_TexelSize.zw;
-                float2 invHalfRes = _PAVolumetricMistTex_TexelSize.xy;
+                float2 lowRes = volTexelSize.zw;
+                float2 invLowRes = volTexelSize.xy;
 
-                float2 texelPos = screenUV * halfRes - 0.5;
+                float2 texelPos = screenUV * lowRes - 0.5;
                 float2 baseTexel = floor(texelPos);
                 float2 f = frac(texelPos);
 
@@ -146,8 +149,8 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                     [unroll]
                     for (int dx = 0; dx <= 1; ++dx)
                     {
-                        float2 tapUV = saturate((baseTexel + float2(dx, dy) + 0.5) * invHalfRes);
-                        float4 mistSample = SAMPLE_TEXTURE2D_X_LOD(_PAVolumetricMistTex, sampler_LinearClamp, tapUV, 0);
+                        float2 tapUV = saturate((baseTexel + float2(dx, dy) + 0.5) * invLowRes);
+                        float4 volSample = SAMPLE_TEXTURE2D_X_LOD(volTex, volSamp, tapUV, 0);
 
                         bool tapIsSky;
                         float tapDepth = GetLinearDepthSafe(SampleSceneDepth(tapUV), tapIsSky);
@@ -156,7 +159,7 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                         if (depthDiff < bestDepthDiff)
                         {
                             bestDepthDiff = depthDiff;
-                            fallbackSample = mistSample;
+                            fallbackSample = volSample;
                         }
 
                         // Reject sky/geometry cross-bleeding and sharp depth discontinuities
@@ -166,7 +169,7 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                         float bilinearWeight = (dx == 0 ? (1.0 - f.x) : f.x) * (dy == 0 ? (1.0 - f.y) : f.y);
                         float w = bilinearWeight * depthWeight;
 
-                        accum += mistSample * w;
+                        accum += volSample * w;
                         weightSum += w;
                     }
                 }
@@ -181,11 +184,12 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                 float2 uv = input.texcoord;
                 float4 sceneColor = SAMPLE_TEXTURE2D_X(_BlitTexture, sampler_LinearClamp, uv);
 
-                bool aerialEnabled = (_PA_AerialParams2.z >= 0.5);
-                int fogMode        = (int)round(_PA_MistParams.x);
-                bool fogActive     = (fogMode > 0 && _PA_MistParams.y > 1e-6);
+                bool aerialEnabled    = (_PA_AerialParams2.z >= 0.5);
+                bool volCloudsEnabled = (_PA_CloudGlobal.x >= 1.5 && _PA_CloudGlobal.y > 0.5);
+                int  fogMode          = (int)round(_PA_MistParams.x);
+                bool fogActive        = (fogMode > 0 && _PA_MistParams.y > 1e-6);
 
-                if (!aerialEnabled && !fogActive)
+                if (!aerialEnabled && !volCloudsEnabled && !fogActive)
                     return sceneColor;
 
                 float2 screenUV = GetNormalizedScreenSpaceUV(input.positionCS);
@@ -242,12 +246,24 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                     }
                 }
 
-                // 2. Atmospheric Height Fog (Mode 1 = Non-Volumetric Analytic Scattering, Mode 2 = Full Volumetric Mist & God Rays)
-                if (fogActive)
+                // 2. Stackable Full 3D Volumetric Clouds (intersects scene depth & attenuates Sky/Sun/Moon/Stars!)
+                if (volCloudsEnabled)
                 {
-                    if (fogMode == 1)
+                    if (_PA_VolCloudQuality.w >= 0.5)
                     {
-                        // Fast closed-form analytic atmospheric scattering fog (zero raymarching!)
+                        // Scaled quality preset (Low/Medium/High/3/4): depth-aware bilateral upsample
+                        float4 cloudSample = SampleVolumetricBilateral(
+                            TEXTURE2D_X_ARGS(_PAVolumetricCloudsTex, sampler_LinearClamp),
+                            _PAVolumetricCloudsTex_TexelSize,
+                            screenUV,
+                            centerLinearDepth,
+                            isSky
+                        );
+                        color = color * cloudSample.a + cloudSample.rgb;
+                    }
+                    else
+                    {
+                        // Ultra / Full-Resolution direct 3D raymarch
                         if (!rayComputed)
                         {
                             if (isSky)
@@ -263,6 +279,46 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                                 distMeters = length(camToWorld);
                                 viewDir = camToWorld / max(1e-5, distMeters);
                             }
+                            rayComputed = true;
+                        }
+
+                        PAAtmosphereParams p = GetAtmosphereParams();
+                        PACloudResult clouds = EvaluateVolumetricClouds3D(
+                            camPos,
+                            viewDir,
+                            distMeters,
+                            isSky,
+                            p,
+                            _PATransmittanceLUT,
+                            _PAMultiScatteringLUT,
+                            sampler_LinearClamp,
+                            input.positionCS.xy
+                        );
+                        color = color * clouds.transmittance + clouds.luminance * p.skyExposure;
+                    }
+                }
+
+                // 3. Atmospheric Height Fog (Mode 1 = Non-Volumetric Analytic Scattering, Mode 2 = Full Volumetric Mist & God Rays)
+                if (fogActive)
+                {
+                    if (fogMode == 1)
+                    {
+                        if (!rayComputed)
+                        {
+                            if (isSky)
+                            {
+                                float3 midWorldPos = ComputeWorldSpacePosition(screenUV, 0.5, UNITY_MATRIX_I_VP);
+                                viewDir = normalize(midWorldPos - camPos);
+                                distMeters = 100000.0;
+                            }
+                            else
+                            {
+                                worldPos = ComputeWorldSpacePosition(screenUV, rawDepth, UNITY_MATRIX_I_VP);
+                                float3 camToWorld = worldPos - camPos;
+                                distMeters = length(camToWorld);
+                                viewDir = camToWorld / max(1e-5, distMeters);
+                            }
+                            rayComputed = true;
                         }
 
                         PAAtmosphereParams p = GetAtmosphereParams();
@@ -280,13 +336,17 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                     }
                     else if (_PA_MistWind.w >= 0.5)
                     {
-                        // Volumetric Mode (Half-Res): 4-tap depth-aware bilateral upsample
-                        float4 mistSample = SampleMistBilateral(screenUV, centerLinearDepth, isSky);
+                        float4 mistSample = SampleVolumetricBilateral(
+                            TEXTURE2D_X_ARGS(_PAVolumetricMistTex, sampler_LinearClamp),
+                            _PAVolumetricMistTex_TexelSize,
+                            screenUV,
+                            centerLinearDepth,
+                            isSky
+                        );
                         color = color * mistSample.a + mistSample.rgb;
                     }
                     else
                     {
-                        // Volumetric Mode (Full-Res): direct raymarch with 3D noise & shadow-map god rays
                         if (!rayComputed)
                         {
                             if (isSky)
@@ -321,6 +381,79 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                 }
 
                 return float4(max(0.0, color), sceneColor.a);
+            }
+            ENDHLSL
+        }
+
+        // ====================================================================
+        // Pass 2: Quality-Scaled Full 3D Volumetric Clouds (Half / 3/4 Res)
+        // Outputs (cloudInScatter.rgb * skyExposure, cloudTransmittance).
+        // ====================================================================
+        Pass
+        {
+            Name "PhysicalAtmosphereVolumetricClouds"
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex Vert
+            #pragma fragment FragVolumetricClouds
+
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+            #include "AtmosphereCommon.hlsl"
+            #include "ProceduralClouds.hlsl"
+            #include "VolumetricClouds.hlsl"
+
+            Texture2D<float4> _PATransmittanceLUT;
+            Texture2D<float4> _PAMultiScatteringLUT;
+
+            float4 FragVolumetricClouds(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+
+                float2 screenUV = input.texcoord;
+                float rawDepth = SampleSceneDepth(screenUV);
+
+                #if UNITY_REVERSED_Z
+                    bool isSky = (rawDepth <= 1e-6);
+                #else
+                    bool isSky = (rawDepth >= 1.0 - 1e-6);
+                #endif
+
+                float3 camPos = _WorldSpaceCameraPos.xyz;
+                float3 viewDir;
+                float distMeters;
+
+                if (isSky)
+                {
+                    float3 midWorldPos = ComputeWorldSpacePosition(screenUV, 0.5, UNITY_MATRIX_I_VP);
+                    viewDir = normalize(midWorldPos - camPos);
+                    distMeters = 100000.0;
+                }
+                else
+                {
+                    float3 worldPos = ComputeWorldSpacePosition(screenUV, rawDepth, UNITY_MATRIX_I_VP);
+                    float3 camToWorld = worldPos - camPos;
+                    distMeters = length(camToWorld);
+                    viewDir = camToWorld / max(1e-5, distMeters);
+                }
+
+                PAAtmosphereParams p = GetAtmosphereParams();
+
+                PACloudResult clouds = EvaluateVolumetricClouds3D(
+                    camPos,
+                    viewDir,
+                    distMeters,
+                    isSky,
+                    p,
+                    _PATransmittanceLUT,
+                    _PAMultiScatteringLUT,
+                    sampler_LinearClamp,
+                    input.positionCS.xy
+                );
+
+                return float4(max(0.0, clouds.luminance * p.skyExposure), saturate(clouds.transmittance));
             }
             ENDHLSL
         }
