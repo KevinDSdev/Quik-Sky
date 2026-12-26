@@ -20,8 +20,12 @@
 // - Exact scene-depth intersection (mountains/structures poke inside clouds)
 // ============================================================================
 
-Texture3D<float4> _PACloudNoise3D;
+Texture3D<float> _PACloudNoise3D;
+
+#ifndef PA_CLOUD_EROSION_3D_DECLARED
+#define PA_CLOUD_EROSION_3D_DECLARED
 Texture3D<float4> _PACloudErosion3D;
+#endif
 
 // x: raymarchSteps (16..96), y: sunSteps (3..8), z: detailErosionEnabled (0/1), w: scaledResFlag (1 = bilateral upsample)
 float4 _PA_VolCloudQuality;
@@ -107,10 +111,182 @@ bool PA_RaySphereSlabInterval(
 }
 
 // ============================================================================
-// True Isotropic 3D Volumetric Cloud Density Field (Schneider / Hillaire Model)
-// Evaluates regional weather envelope -> 128^3 3D Perlin-Worley domes ->
-// vertical morphology gradient -> 32^3 3D high-freq Worley cauliflower erosion.
+// [2.3] Cached Regional Weather Envelope (Sampled ONCE per primary cloud step
+// and reused across detail test, near sun-march taps, and upward ambient probe!
+// Eliminates 10-14 redundant 2D weather texture fetches per dense step!)
 // ============================================================================
+struct PACloudWeatherCache
+{
+    float  regionalCov;
+    float  topHeight;
+    float  verticalFreqScale;
+    float  ySliceJitter;
+    float2 shapeWarpKm;
+};
+
+float2 PA_CloudStretchedXZ(float2 posXZ, float h, float thicknessKm, float2 windOffsetKm, float stretch, float windAngleRad)
+{
+    float2 localXZ = PA_Rotate2D(posXZ - windOffsetKm, -windAngleRad);
+    float safeStretch = clamp(stretch, 0.2, 5.0);
+    float2 stretchedXZ = float2(localXZ.x / safeStretch, localXZ.y * safeStretch);
+    return stretchedXZ + float2(0.28, 0.06) * (h * thicknessKm);
+}
+
+float PA_CloudHeightGradient(int shapeType, float h, float topHeight)
+{
+    if (shapeType == PA_CLOUD_SHAPE_CUMULUS)
+        return smoothstep(0.0, 0.09, h) * smoothstep(topHeight, max(0.12, topHeight * 0.34), h);
+    else if (shapeType == PA_CLOUD_SHAPE_STRATOCUMULUS)
+        return smoothstep(0.0, 0.14, h) * smoothstep(topHeight, max(0.18, topHeight * 0.45), h);
+    else if (shapeType == PA_CLOUD_SHAPE_STRATUS)
+        return smoothstep(0.0, 0.12, h) * smoothstep(1.0, 0.62, h);
+    else // PA_CLOUD_SHAPE_ALTOCUMULUS
+        return smoothstep(0.0, 0.18, h) * smoothstep(1.0, 0.48, h);
+}
+
+PACloudWeatherCache SampleCloudWeatherEnvelope(
+    float2 stretchedXZ,
+    int shapeType,
+    float coverage,
+    float macroScale)
+{
+    PACloudWeatherCache wc;
+    wc.regionalCov = 0.0;
+    wc.topHeight = 1.0;
+    wc.verticalFreqScale = 1.0;
+    wc.ySliceJitter = 0.0;
+    wc.shapeWarpKm = float2(0.0, 0.0);
+
+    if (coverage <= 0.001)
+        return wc;
+
+    // 2 rotated octaves at irrational ratio (1 : 2.137) + domain warp -> zero grid rows across 150+ km
+    float2 wUV0 = stretchedXZ * (0.0115 * macroScale);
+    float4 w0 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, wUV0, 0);
+    float2 wWarp = (w0.ga - 0.5) * 0.26;
+    float2 wUV1 = mul(PA_LAYER_ROT, wUV0 + wWarp) * 2.137 + float2(0.37, 0.61);
+    float4 w1 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, wUV1, 0);
+
+    float weatherCov = saturate(w0.r * 0.58 + w1.r * 0.42);
+    float towerPotential = saturate(w0.g * 0.55 + w1.b * 0.45);
+
+    if (shapeType == PA_CLOUD_SHAPE_CUMULUS)
+    {
+        wc.topHeight = lerp(0.38, 1.0, smoothstep(0.20, 0.86, towerPotential * 0.78 + coverage * 0.28));
+        wc.verticalFreqScale = 0.85;
+
+        float covLo = lerp(0.76, 0.0, saturate(coverage));
+        float covHi = lerp(0.98, 0.26, saturate(coverage));
+        float primaryCluster = smoothstep(covLo, covHi, weatherCov);
+        float secondaryPuffs = smoothstep(covLo - 0.05, covHi + 0.10, saturate(weatherCov * 0.65 + w1.g * 0.42));
+        wc.regionalCov = saturate(max(primaryCluster, secondaryPuffs * 0.82));
+    }
+    else if (shapeType == PA_CLOUD_SHAPE_STRATOCUMULUS)
+    {
+        float2 bankUV = float2(wUV0.x * 0.65, wUV0.y * 1.45) + (w1.ra - 0.5) * 0.16;
+        float wb = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, bankUV, 0).r;
+        float bankSig = saturate(wb * 0.62 + w1.r * 0.38);
+        wc.topHeight = lerp(0.52, 0.96, bankSig);
+        wc.verticalFreqScale = 1.12;
+
+        float covLo = lerp(0.74, 0.0, saturate(coverage));
+        float covHi = lerp(0.96, 0.28, saturate(coverage));
+        wc.regionalCov = smoothstep(covLo, covHi, bankSig);
+    }
+    else if (shapeType == PA_CLOUD_SHAPE_STRATUS)
+    {
+        wc.topHeight = 1.0;
+        wc.verticalFreqScale = 1.25;
+
+        float covLo = lerp(0.68, 0.0, saturate(coverage));
+        float covHi = lerp(0.94, 0.22, saturate(coverage));
+        wc.regionalCov = smoothstep(covLo, covHi, saturate(weatherCov * 0.72 + 0.18));
+    }
+    else // PA_CLOUD_SHAPE_ALTOCUMULUS
+    {
+        float patchMask = smoothstep(0.28, 0.76, weatherCov);
+        wc.topHeight = 1.0;
+        wc.verticalFreqScale = 1.30;
+
+        float covLo = lerp(0.72, 0.0, saturate(coverage));
+        float covHi = lerp(0.95, 0.30, saturate(coverage));
+        wc.regionalCov = saturate(patchMask * smoothstep(covLo, covHi, saturate(w1.g * 0.65 + weatherCov * 0.35)));
+    }
+
+    wc.shapeWarpKm = ((w0.gb - 0.5) * 6.8 + (w1.ra - 0.5) * 3.4) / max(0.25, macroScale);
+    wc.ySliceJitter = (w1.b - 0.5) * 0.38;
+    return wc;
+}
+
+// ============================================================================
+// True Isotropic 3D Volumetric Cloud Density Field (Using Pre-Cached Weather!)
+// [2.2] Reads pre-combined single-channel R8_UNorm 128^3 shape volume
+// ============================================================================
+float SampleVolumetricCloudDensity3D_Cached(
+    float3 samplePosKm,
+    float2 stretchedXZ,
+    float altitudeKm,
+    float h,
+    int shapeType,
+    float softness,
+    float macroScale,
+    float detailStrength,
+    PACloudWeatherCache wc,
+    bool doDetailErosion)
+{
+    if (wc.regionalCov <= 0.001 || h <= 0.0 || h >= 1.0)
+        return 0.0;
+
+    float heightGrad = PA_CloudHeightGradient(shapeType, h, wc.topHeight);
+    if (heightGrad <= 0.001)
+        return 0.0;
+
+    // 1. TRUE ISOTROPIC WORLD-SPACE 3D SHAPE VOLUME (_PACloudNoise3D, 128^3 R8_UNorm pre-baked baseShape!)
+    float shapeFreq = 0.085 * macroScale;
+    float2 warpedXZ = stretchedXZ + wc.shapeWarpKm;
+    float localYKm = samplePosKm.y - altitudeKm;
+
+    float3 shapeUVW = float3(
+        warpedXZ.x * shapeFreq,
+        localYKm * shapeFreq * wc.verticalFreqScale + wc.ySliceJitter,
+        warpedXZ.y * shapeFreq
+    );
+
+    float prebakedShape = _PACloudNoise3D.SampleLevel(sampler_LinearRepeat, shapeUVW, 0);
+    float baseShape = saturate(prebakedShape * heightGrad);
+
+    // Apply regional coverage mask (crisp solid cores with clean sky breaks!)
+    float covThreshold = 1.0 - wc.regionalCov;
+    float baseCloud = PA_CloudRemap(baseShape, covThreshold * 0.88, min(1.0, covThreshold * 0.88 + lerp(0.20, 0.52, softness)));
+    baseCloud *= saturate(wc.regionalCov * 1.20);
+
+    if (baseCloud <= 0.001)
+        return 0.0;
+
+    // 2. TRUE 3D HIGH-FREQUENCY WORLEY EROSION (_PACloudErosion3D, 32^3)
+    if (doDetailErosion && detailStrength > 0.001)
+    {
+        float2 rotErosionXZ = mul(PA_LAYER_ROT, warpedXZ);
+        float3 erosionUVW = float3(
+            rotErosionXZ.x * (shapeFreq * 4.25),
+            localYKm * (shapeFreq * 4.25 * wc.verticalFreqScale) - h * 0.18,
+            rotErosionXZ.y * (shapeFreq * 4.25)
+        );
+        float4 erosionTex = _PACloudErosion3D.SampleLevel(sampler_LinearRepeat, erosionUVW, 0);
+
+        float3 curlShift = (erosionTex.aaa - 0.5) * 0.10;
+        erosionTex = _PACloudErosion3D.SampleLevel(sampler_LinearRepeat, erosionUVW + curlShift, 0);
+
+        float highFreqFBM = erosionTex.r * 0.625 + erosionTex.g * 0.250 + erosionTex.b * 0.125;
+        float highFreqMod = lerp(highFreqFBM, 1.0 - highFreqFBM, saturate(h * 2.4));
+
+        float erosionWeight = lerp(0.18, 0.58, detailStrength) * lerp(1.0, 0.52, softness);
+        baseCloud = PA_CloudRemap(baseCloud, highFreqMod * erosionWeight, 1.0);
+    }
+
+    return saturate(pow(baseCloud, lerp(0.75, 1.35, softness)));
+}
+
 float SampleVolumetricCloudDensity3D(
     float3 samplePosKm,
     float altitudeKm,
@@ -129,140 +305,11 @@ float SampleVolumetricCloudDensity3D(
     if (coverage <= 0.001 || h <= 0.0 || h >= 1.0)
         return 0.0;
 
-    // Align horizontal coordinates to wind direction & apply natural vertical wind shear
-    float2 localXZ = PA_Rotate2D(samplePosKm.xz - windOffsetKm, -windAngleRad);
-    float safeStretch = clamp(stretch, 0.2, 5.0);
-    float2 stretchedXZ = float2(localXZ.x / safeStretch, localXZ.y * safeStretch);
-    stretchedXZ += float2(0.28, 0.06) * (h * thicknessKm);
-
-    // 1. Multi-scale NON-REPEATING regional weather envelope (2 rotated octaves at irrational ratio + warp!)
-    //    Eliminates rectilinear grid rows across 150+ km AND carves genuine open blue-sky valleys between clusters!
-    float2 wUV0 = stretchedXZ * (0.0115 * macroScale);
-    float4 w0 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, wUV0, 0);
-    float2 wWarp = (w0.ga - 0.5) * 0.26;
-    float2 wUV1 = mul(PA_LAYER_ROT, wUV0 + wWarp) * 2.137 + float2(0.37, 0.61);
-    float4 w1 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, wUV1, 0);
-
-    float weatherCov = saturate(w0.r * 0.58 + w1.r * 0.42);
-    float towerPotential = saturate(w0.g * 0.55 + w1.b * 0.45);
-
-    // Quick weather-based vertical height gradient & genuine clear-sky carving per cloud morphology
-    float heightGrad;
-    float verticalFreqScale;
-    float regionalCov;
-
-    if (shapeType == PA_CLOUD_SHAPE_CUMULUS)
-    {
-        // Classic towering Cumulus: crisp flat condensation base, bulging belly, towering rounded domes!
-        float topHeight = lerp(0.38, 1.0, smoothstep(0.20, 0.86, towerPotential * 0.78 + coverage * 0.28));
-        float botGrad = smoothstep(0.0, 0.09, h);
-        float topGrad = smoothstep(topHeight, max(0.12, topHeight * 0.34), h);
-        heightGrad = botGrad * topGrad;
-        verticalFreqScale = 0.85;
-
-        // Genuine clear-sky openings at mid coverage (no wall-to-wall carpet!) merging into overcast near 1.0
-        float covLo = lerp(0.76, 0.0, saturate(coverage));
-        float covHi = lerp(0.98, 0.26, saturate(coverage));
-        float primaryCluster = smoothstep(covLo, covHi, weatherCov);
-        float secondaryPuffs = smoothstep(covLo - 0.05, covHi + 0.10, saturate(weatherCov * 0.65 + w1.g * 0.42));
-        regionalCov = saturate(max(primaryCluster, secondaryPuffs * 0.82));
-    }
-    else if (shapeType == PA_CLOUD_SHAPE_STRATOCUMULUS)
-    {
-        // Sweeping organic horizontal cloud banks with rolling 3D billows
-        float2 bankUV = float2(wUV0.x * 0.65, wUV0.y * 1.45) + (w1.ra - 0.5) * 0.16;
-        float wb = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, bankUV, 0).r;
-        float bankSig = saturate(wb * 0.62 + w1.r * 0.38);
-        float topHeight = lerp(0.52, 0.96, bankSig);
-        heightGrad = smoothstep(0.0, 0.14, h) * smoothstep(topHeight, max(0.18, topHeight * 0.45), h);
-        verticalFreqScale = 1.12;
-
-        float covLo = lerp(0.74, 0.0, saturate(coverage));
-        float covHi = lerp(0.96, 0.28, saturate(coverage));
-        regionalCov = smoothstep(covLo, covHi, bankSig);
-    }
-    else if (shapeType == PA_CLOUD_SHAPE_STRATUS)
-    {
-        // Dense brooding overcast deck with rolling 3D underside
-        heightGrad = smoothstep(0.0, 0.12, h) * smoothstep(1.0, 0.62, h);
-        verticalFreqScale = 1.25;
-        float covLo = lerp(0.68, 0.0, saturate(coverage));
-        float covHi = lerp(0.94, 0.22, saturate(coverage));
-        regionalCov = smoothstep(covLo, covHi, saturate(weatherCov * 0.72 + 0.18));
-    }
-    else // PA_CLOUD_SHAPE_ALTOCUMULUS
-    {
-        // High-altitude dappled 3D cellular puff flocks
-        float patchMask = smoothstep(0.28, 0.76, weatherCov);
-        heightGrad = smoothstep(0.0, 0.18, h) * smoothstep(1.0, 0.48, h);
-        verticalFreqScale = 1.30;
-        float covLo = lerp(0.72, 0.0, saturate(coverage));
-        float covHi = lerp(0.95, 0.30, saturate(coverage));
-        regionalCov = saturate(patchMask * smoothstep(covLo, covHi, saturate(w1.g * 0.65 + weatherCov * 0.35)));
-    }
-
-    if (heightGrad <= 0.001 || regionalCov <= 0.001)
-        return 0.0;
-
-    // 2. TRUE ISOTROPIC WORLD-SPACE 3D SHAPE VOLUME (_PACloudNoise3D, 128^3) WITH NON-REPEATING DOMAIN WARP!
-    //    1 full 3D tile ≈ 11.8 km in X, Y, Z, smoothly warped +/- 6 km by the 90 km rotated weather field
-    //    + vertical slice jitter so NO grid rows or repeating cloud silhouettes can EVER line up!
-    float shapeFreq = 0.085 * macroScale;
-    float2 shapeWarpKm = ((w0.gb - 0.5) * 6.8 + (w1.ra - 0.5) * 3.4) / max(0.25, macroScale);
-    float2 warpedXZ = stretchedXZ + shapeWarpKm;
-    float localYKm = samplePosKm.y - altitudeKm;
-    float ySliceJitter = (w1.b - 0.5) * 0.38;
-
-    float3 shapeUVW = float3(
-        warpedXZ.x * shapeFreq,
-        localYKm * shapeFreq * verticalFreqScale + ySliceJitter,
-        warpedXZ.y * shapeFreq
+    float2 stretchedXZ = PA_CloudStretchedXZ(samplePosKm.xz, h, thicknessKm, windOffsetKm, stretch, windAngleRad);
+    PACloudWeatherCache wc = SampleCloudWeatherEnvelope(stretchedXZ, shapeType, coverage, macroScale);
+    return SampleVolumetricCloudDensity3D_Cached(
+        samplePosKm, stretchedXZ, altitudeKm, h, shapeType, softness, macroScale, detailStrength, wc, doDetailErosion
     );
-
-    float4 shapeTex = _PACloudNoise3D.SampleLevel(sampler_LinearRepeat, shapeUVW, 0);
-    float lowFreqFBM = shapeTex.g * 0.625 + shapeTex.b * 0.250 + shapeTex.a * 0.125;
-
-    // Schneider / HDRP convex cauliflower base shape:
-    // High Perlin-Worley + 3-octave 3D Worley FBM positively pushes out bold spherical domes!
-    float baseShape = PA_CloudRemap(shapeTex.r * 0.70 + lowFreqFBM * 0.40, 0.16, 0.96);
-    baseShape = saturate(baseShape * heightGrad);
-
-    // Apply regional coverage mask (crisp solid cores with clean sky breaks!)
-    float covThreshold = 1.0 - regionalCov;
-    float baseCloud = PA_CloudRemap(baseShape, covThreshold * 0.88, min(1.0, covThreshold * 0.88 + lerp(0.20, 0.52, softness)));
-    baseCloud *= saturate(regionalCov * 1.20);
-
-    if (baseCloud <= 0.001)
-        return 0.0;
-
-    // 3. TRUE 3D HIGH-FREQUENCY WORLEY EROSION (_PACloudErosion3D, 32^3)!
-    //    Rotated + warped erosion coordinates carve crisp, organic cauliflower cotton tufts with zero tiling!
-    if (doDetailErosion && detailStrength > 0.001)
-    {
-        float2 rotErosionXZ = mul(PA_LAYER_ROT, warpedXZ);
-        float3 erosionUVW = float3(
-            rotErosionXZ.x * (shapeFreq * 4.25),
-            localYKm * (shapeFreq * 4.25 * verticalFreqScale) - h * 0.18,
-            rotErosionXZ.y * (shapeFreq * 4.25)
-        );
-        float4 erosionTex = _PACloudErosion3D.SampleLevel(sampler_LinearRepeat, erosionUVW, 0);
-
-        // Subtle 3D curl turbulence displaces detail wisps organically
-        float3 curlShift = (erosionTex.aaa - 0.5) * 0.10;
-        erosionTex = _PACloudErosion3D.SampleLevel(sampler_LinearRepeat, erosionUVW + curlShift, 0);
-
-        float highFreqFBM = erosionTex.r * 0.625 + erosionTex.g * 0.250 + erosionTex.b * 0.125;
-
-        // Wispy shredded cloud undersides (low h) -> crisp bubbly cauliflower domes (mid/upper h)!
-        float highFreqMod = lerp(highFreqFBM, 1.0 - highFreqFBM, saturate(h * 2.4));
-
-        // Erode outer shell strongly while preserving dense opaque cloud cores
-        float erosionWeight = lerp(0.18, 0.58, detailStrength) * lerp(1.0, 0.52, softness);
-        baseCloud = PA_CloudRemap(baseCloud, highFreqMod * erosionWeight, 1.0);
-    }
-
-    // Crisp density shaping: soft clouds stay feathery, low-softness cumulus stays bold & cotton-like!
-    return saturate(pow(baseCloud, lerp(0.75, 1.35, softness)));
 }
 
 // Short geometric sun-march distances (fraction of thicknessKm):
@@ -293,10 +340,21 @@ PACloudResult EvaluateVolumetricClouds3D(
         return outRes;
 
     float camAltKm = max(0.001, p.cameraAltitude + max(0.0, camPosWS.y) * p.worldMetersToKm * 0.001);
+    float maxSceneDistKm = isSky ? 220.0 : (sceneDistMeters * p.worldMetersToKm * 0.001);
+
+    // [2.1] Early foreground depth rejection: when camera is below all cloud layers and the pixel
+    // hits terrain/buildings closer than the gap to the lowest cloud (or looks downward), skip 100% of cloud work!
+    float minCloudAltKm = _PA_CloudGlobal.w;
+    if (camAltKm < minCloudAltKm)
+    {
+        if (viewDir.y <= -0.025)
+            return outRes;
+        if (!isSky && maxSceneDistKm <= (minCloudAltKm - camAltKm))
+            return outRes;
+    }
+
     float3 localOriginKm = float3(0.0, p.bottomRadius + camAltKm, 0.0);
     float2 camHorizKm = camPosWS.xz * (p.worldMetersToKm * 0.001);
-
-    float maxSceneDistKm = isSky ? 220.0 : (sceneDistMeters * p.worldMetersToKm * 0.001);
 
     int baseSteps = clamp((int)round(_PA_VolCloudQuality.x), 16, 96);
     int sunSteps  = clamp((int)round(_PA_VolCloudQuality.y), 3, 8);
@@ -491,11 +549,14 @@ PACloudResult EvaluateVolumetricClouds3D(
             float h = saturate((sampleAlt - altitudeKm) / thicknessKm);
             float3 worldSampleKm = float3(camHorizKm.x + localPosKm.x, sampleAlt, camHorizKm.y + localPosKm.z);
 
-            // Fast coarse macro density check (zero detail texture or sun-marching in empty sky!)
-            float coarseDens = SampleVolumetricCloudDensity3D(
-                worldSampleKm, altitudeKm, thicknessKm, h, shapeType,
-                coverage, softness, macroScale, detailStrength,
-                wind.xy, wind.z, wind.w, false
+            // [2.3] Sample regional weather envelope ONCE and reuse across coarse, detail, near sun taps & ambient probe!
+            float2 primaryStretchedXZ = PA_CloudStretchedXZ(worldSampleKm.xz, h, thicknessKm, wind.xy, wind.z, wind.w);
+            PACloudWeatherCache wCache = SampleCloudWeatherEnvelope(primaryStretchedXZ, shapeType, coverage, macroScale);
+
+            // Fast coarse macro density check (zero 3D detail or sun-marching in empty sky!)
+            float coarseDens = SampleVolumetricCloudDensity3D_Cached(
+                worldSampleKm, primaryStretchedXZ, altitudeKm, h, shapeType,
+                softness, macroScale, detailStrength, wCache, false
             ) * horizonFade;
 
             if (coarseDens <= 0.001)
@@ -513,16 +574,16 @@ PACloudResult EvaluateVolumetricClouds3D(
                 sampleAlt = length(localPosKm) - p.bottomRadius;
                 h = saturate((sampleAlt - altitudeKm) / thicknessKm);
                 worldSampleKm = float3(camHorizKm.x + localPosKm.x, sampleAlt, camHorizKm.y + localPosKm.z);
+                primaryStretchedXZ = PA_CloudStretchedXZ(worldSampleKm.xz, h, thicknessKm, wind.xy, wind.z, wind.w);
             }
             inCloud = true;
 
-            // Full 3D detail erosion evaluation (automatically skips detail beyond 70 km where sub-pixel!)
+            // Full 3D detail erosion evaluation reusing cached weather envelope (skips detail beyond 70 km)
             bool doStepDetail = useDetail && (t < 70.0);
             float dens = doStepDetail
-                ? SampleVolumetricCloudDensity3D(
-                    worldSampleKm, altitudeKm, thicknessKm, h, shapeType,
-                    coverage, softness, macroScale, detailStrength,
-                    wind.xy, wind.z, wind.w, true) * horizonFade
+                ? SampleVolumetricCloudDensity3D_Cached(
+                    worldSampleKm, primaryStretchedXZ, altitudeKm, h, shapeType,
+                    softness, macroScale, detailStrength, wCache, true) * horizonFade
                 : coarseDens;
 
             if (dens > 0.001)
@@ -532,8 +593,7 @@ PACloudResult EvaluateVolumetricClouds3D(
 
                 // ------------------------------------------------------------
                 // HDRP-Style Short-Step Geometric Sun-Marching!
-                // First 2 taps include 3D detail erosion so EVERY cauliflower
-                // lobe casts a crisp 3D shadow into neighboring crevices!
+                // [2.3] Near taps (ls < 4) reuse cached 87 km weather envelope (saves 8+ 2D fetches/step!)
                 // ------------------------------------------------------------
                 float sunOD = 0.0;
                 float prevOff = 0.0;
@@ -551,11 +611,23 @@ PACloudResult EvaluateVolumetricClouds3D(
                         break;
 
                     bool sunDetail = doStepDetail && (ls < 2);
-                    float sd = SampleVolumetricCloudDensity3D(
-                        sunPosKm, altitudeKm, thicknessKm, sunH, shapeType,
-                        coverage, softness, macroScale, detailStrength,
-                        wind.xy, wind.z, wind.w, sunDetail
-                    );
+                    float sd;
+                    if (ls < 4)
+                    {
+                        float2 sunStretchedXZ = PA_CloudStretchedXZ(sunPosKm.xz, sunH, thicknessKm, wind.xy, wind.z, wind.w);
+                        sd = SampleVolumetricCloudDensity3D_Cached(
+                            sunPosKm, sunStretchedXZ, altitudeKm, sunH, shapeType,
+                            softness, macroScale, detailStrength, wCache, sunDetail
+                        );
+                    }
+                    else
+                    {
+                        sd = SampleVolumetricCloudDensity3D(
+                            sunPosKm, altitudeKm, thicknessKm, sunH, shapeType,
+                            coverage, softness, macroScale, detailStrength,
+                            wind.xy, wind.z, wind.w, false
+                        );
+                    }
                     sunOD += sd * segLen;
                 }
 
@@ -597,15 +669,19 @@ PACloudResult EvaluateVolumetricClouds3D(
 
                 // ------------------------------------------------------------
                 // Local Upward Sky Ambient Occlusion + Subtle Ground Bounce!
+                // [2.3] Directly above the exact same XZ -> reuses wCache with ZERO extra 2D weather fetches!
                 // ------------------------------------------------------------
                 float ambProbeH = saturate(h + 0.16);
-                float ambProbeDens = (ambProbeH < 0.99)
-                    ? SampleVolumetricCloudDensity3D(
+                float ambProbeDens = 0.0;
+                if (ambProbeH < 0.99)
+                {
+                    float2 ambStretchedXZ = primaryStretchedXZ + float2(0.28, 0.06) * (0.16 * thicknessKm);
+                    ambProbeDens = SampleVolumetricCloudDensity3D_Cached(
                         worldSampleKm + float3(0.0, thicknessKm * 0.16, 0.0),
-                        altitudeKm, thicknessKm, ambProbeH, shapeType,
-                        coverage, softness, macroScale, detailStrength,
-                        wind.xy, wind.z, wind.w, false)
-                    : 0.0;
+                        ambStretchedXZ, altitudeKm, ambProbeH, shapeType,
+                        softness, macroScale, detailStrength, wCache, false
+                    );
+                }
 
                 float ambVis = exp(-ambProbeDens * densityScale * 2.4);
                 float heightAO = lerp(0.24, 1.05, pow(h, 0.55));

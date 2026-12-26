@@ -16,54 +16,22 @@ float4 _PA_MistParams3;      // x: ambientIntensity, y: shadowStrength, z: noise
 float4 _PA_MistAlbedo;       // xyz: linear mist albedo tint, w: raymarchSteps
 float4 _PA_MistWind;         // xyz: world-space wind offset (windSpeed * time), w: halfResolutionFlag (1 = half-res)
 
+#ifndef PA_CLOUD_EROSION_3D_DECLARED
+#define PA_CLOUD_EROSION_3D_DECLARED
+Texture3D<float4> _PACloudErosion3D;
+#endif
+
 // ============================================================================
-// Fast Smooth 3D Value Noise & 2-Octave FBM (Zero Texture Lookups)
+// [2.7] Hardware 3D Texture Mist Turbulence (Replaces 16-Hash ALU 3D FBM!)
+// Samples channel A (seamless 32^3 3D Perlin FBM) in 1 single trilinear fetch.
 // ============================================================================
-float PA_Hash31(float3 p)
-{
-    p = frac(p * float3(0.1031, 0.1030, 0.0973));
-    p += dot(p, p.yxz + 33.33);
-    return frac((p.x + p.y) * p.z);
-}
-
-float PA_Noise3D(float3 p)
-{
-    float3 i = floor(p);
-    float3 f = frac(p);
-    // Cubic Hermite smoothstep (faster than quintic, visually identical for soft mist)
-    float3 u = f * f * (3.0 - 2.0 * f);
-
-    float n000 = PA_Hash31(i + float3(0.0, 0.0, 0.0));
-    float n100 = PA_Hash31(i + float3(1.0, 0.0, 0.0));
-    float n010 = PA_Hash31(i + float3(0.0, 1.0, 0.0));
-    float n110 = PA_Hash31(i + float3(1.0, 1.0, 0.0));
-    float n001 = PA_Hash31(i + float3(0.0, 0.0, 1.0));
-    float n101 = PA_Hash31(i + float3(1.0, 0.0, 1.0));
-    float n011 = PA_Hash31(i + float3(0.0, 1.0, 1.0));
-    float n111 = PA_Hash31(i + float3(1.0, 1.0, 1.0));
-
-    float nx00 = lerp(n000, n100, u.x);
-    float nx10 = lerp(n010, n110, u.x);
-    float nx01 = lerp(n001, n101, u.x);
-    float nx11 = lerp(n011, n111, u.x);
-
-    float nxy0 = lerp(nx00, nx10, u.y);
-    float nxy1 = lerp(nx01, nx11, u.y);
-    return lerp(nxy0, nxy1, u.z);
-}
-
 float PA_MistFBM(float3 worldPos)
 {
     float scale = max(1e-4, _PA_MistParams3.w);
-    // Stretch noise slightly horizontally for realistic stratified mist banks
-    float3 p = (worldPos - _PA_MistWind.xyz) * float3(scale, scale * 2.1, scale);
-
-    // 2-octave FBM (33% fewer hashes than 3-octave, ideal for smooth volumetric fog)
-    float val = PA_Noise3D(p) * 0.667;
-    p = p * 2.11 + float3(13.1, 7.4, 19.7);
-    val += PA_Noise3D(p) * 0.333;
-
-    return saturate(val);
+    // Stretch slightly horizontally for realistic stratified mist banks;
+    // 0.25 factor matches the 4-octave frequency baked into _PACloudErosion3D.a!
+    float3 uvw = (worldPos - _PA_MistWind.xyz) * float3(scale * 0.25, scale * 0.52, scale * 0.25);
+    return saturate(_PACloudErosion3D.SampleLevel(sampler_LinearRepeat, uvw, 0).a);
 }
 
 float SampleMistDensity(float3 posWS)

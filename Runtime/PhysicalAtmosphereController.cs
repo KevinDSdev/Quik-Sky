@@ -155,6 +155,8 @@ namespace PhysicalAtmosphere
         private readonly Vector4[] m_CloudTintArr = new Vector4[MaxCloudLayers];
         private int m_LastStaticHash;
         private int m_LastDynamicHash;
+        private int m_LastUpdatedFrame = -1;
+        private bool m_ForceNextUpdate = true;
         private double m_LastGiUpdateTime = -100.0;
         private bool m_PendingGiUpdate;
 
@@ -227,6 +229,7 @@ namespace PhysicalAtmosphere
             m_StaticLutsDirty = true;
             m_SkyViewDirty = true;
             m_PendingGiUpdate = true;
+            m_ForceNextUpdate = true;
         }
 
         public void ApplyPreset(AtmospherePreset preset)
@@ -317,7 +320,11 @@ namespace PhysicalAtmosphere
                 m_CloudNoiseGenerated = false;
             }
 
-            if (CloudNoise3DTexture == null || !CloudNoise3DTexture.IsCreated() || CloudNoise3DTexture.width != CloudNoise3DSize)
+            GraphicsFormat shape3DFormat = SystemInfo.IsFormatSupported(GraphicsFormat.R8_UNorm, GraphicsFormatUsage.LoadStore)
+                ? GraphicsFormat.R8_UNorm
+                : GraphicsFormat.R16_SFloat;
+
+            if (CloudNoise3DTexture == null || !CloudNoise3DTexture.IsCreated() || CloudNoise3DTexture.width != CloudNoise3DSize || CloudNoise3DTexture.graphicsFormat != shape3DFormat)
             {
                 if (CloudNoise3DTexture != null)
                     CloudNoise3DTexture.Release();
@@ -326,7 +333,7 @@ namespace PhysicalAtmosphere
                 {
                     dimension = TextureDimension.Tex3D,
                     volumeDepth = CloudNoise3DSize,
-                    graphicsFormat = GraphicsFormat.R8G8B8A8_UNorm,
+                    graphicsFormat = shape3DFormat,
                     depthBufferBits = 0,
                     msaaSamples = 1,
                     enableRandomWrite = true,
@@ -441,6 +448,19 @@ namespace PhysicalAtmosphere
         {
             if (profile == null)
                 return;
+
+            // [2.4] Per-frame deduplication: skip redundant CPU work when both LateUpdate()
+            // and RenderGraph RecordRenderGraph() invoke UpdateAtmosphere() in the same frame
+            bool sunTransformMoved =
+                sunControlMode == SunControlMode.FollowSunLightTransform &&
+                sunLight != null &&
+                Vector3.Dot(-sunLight.transform.forward, SunDirection) < 0.999999f;
+
+            if (!forceImmediate && !m_ForceNextUpdate && !sunTransformMoved && m_LastUpdatedFrame == Time.frameCount)
+                return;
+
+            m_LastUpdatedFrame = Time.frameCount;
+            m_ForceNextUpdate = false;
 
             // 1. Resolve sun & moon directions (either from Elevation/Azimuth sliders or existing Directional Light transform)
             ResolveSunDirection();
@@ -676,8 +696,10 @@ namespace PhysicalAtmosphere
 
             profile.GetResolvedVolumetricCloudQuality(out int volSteps, out int volSunSteps, out bool volDetail, out VolumetricCloudResolution volRes);
             float usesScaledPass = (volRes != VolumetricCloudResolution.Full) ? 1.0f : 0.0f;
+            // [2.1] Pack lowest active cloud altitude in .w for instant foreground depth early-out
+            float minCloudAltKm = (activeCount > 0) ? Mathf.Max(0.25f, m_SortedCloudLayers[0].altitudeKm) : 0.0f;
 
-            Shader.SetGlobalVector(PropCloudGlobal, new Vector4(cloudModeVal, activeCount, profile.cloudShadowInMist, 0.0f));
+            Shader.SetGlobalVector(PropCloudGlobal, new Vector4(cloudModeVal, activeCount, profile.cloudShadowInMist, minCloudAltKm));
             Shader.SetGlobalVector(PropVolCloudQuality, new Vector4(volSteps, volSunSteps, volDetail ? 1.0f : 0.0f, usesScaledPass));
             Shader.SetGlobalVectorArray(PropCloudLayerGeom, m_CloudGeomArr);
             Shader.SetGlobalVectorArray(PropCloudLayerShape, m_CloudShapeArr);

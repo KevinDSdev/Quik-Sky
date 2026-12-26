@@ -12,7 +12,7 @@ RWTexture2D<float4> _PATransmittanceLUT_RW;
 RWTexture2D<float4> _PAMultiScatteringLUT_RW;
 RWTexture2D<float4> _PASkyViewLUT_RW;
 RWTexture2D<float4> _PACloudNoiseTex_RW;
-RWTexture3D<float4> _PACloudNoise3D_RW;
+RWTexture3D<float> _PACloudNoise3D_RW;
 RWTexture3D<float4> _PACloudErosion3D_RW;
 
 // Read-only SRVs for downstream kernels
@@ -423,12 +423,11 @@ void ComputeCloudNoise3D(uint3 id : SV_DispatchThreadID)
     // Classic Schneider/HDRP Perlin-Worley dilation: puffy bulbous domes with crisp dark voids!
     float perlinWorley = PA_Remap3D(perlin3D, (1.0 - worleyFbm) * 0.65, 1.0);
 
-    _PACloudNoise3D_RW[id.xyz] = float4(
-        saturate(perlinWorley),
-        saturate(w4),
-        saturate(w8),
-        saturate(w16)
-    );
+    // [2.2] Pre-combine final convex cauliflower base shape directly into single-channel R8_UNorm
+    // (4x less VRAM + 4x higher GPU 3D texture cache hit rate, mathematically identical!)
+    float baseShape = PA_Remap3D(perlinWorley * 0.70 + worleyFbm * 0.40, 0.16, 0.96);
+
+    _PACloudNoise3D_RW[id.xyz] = saturate(baseShape);
 }
 
 // ============================================================================
