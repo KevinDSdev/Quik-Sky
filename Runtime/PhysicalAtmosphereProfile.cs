@@ -11,6 +11,20 @@ namespace PhysicalAtmosphere
         public InspectorLabelAttribute(string label) => Label = label;
     }
 
+    public enum AtmosphereQualityTier
+    {
+        [InspectorName("Performance (Fastest - Layered Clouds, Analytic Fog, SkyView LUT)")]
+        Performance = 0,
+        [InspectorName("Medium (Balanced - Half Res + 2x2 Temporal, 4 Sun, 3 MS, 85km)")]
+        Medium = 1,
+        [InspectorName("High (Default - 75% Res, 6 Sun, 4 MS, 110km)")]
+        High = 2,
+        [InspectorName("Ultra (Cinematic - Full Res, 7 Sun, 4 MS, 140km, Direct Sky)")]
+        Ultra = 3,
+        [InspectorName("Custom")]
+        Custom = 4
+    }
+
     public enum CloudMode
     {
         Off = 0,
@@ -32,13 +46,13 @@ namespace PhysicalAtmosphere
 
     public enum VolumetricCloudQuality
     {
-        [InspectorName("Low (Fastest - Half Res, 24 Steps)")]
+        [InspectorName("Performance (Quarter Res + 2x2 Temporal, 24 Steps, 2 Sun, 2 MS, 55km)")]
         Low = 0,
-        [InspectorName("Medium (Balanced - Half Res, 40 Steps)")]
+        [InspectorName("Medium (Half Res + 2x2 Temporal, 40 Steps, 4 Sun, 3 MS, 85km)")]
         Medium = 1,
-        [InspectorName("High (Recommended - 75% Res, 56 Steps)")]
+        [InspectorName("High (Default - 75% Res, 56 Steps, 6 Sun, 4 MS, 110km)")]
         High = 2,
-        [InspectorName("Ultra (Cinematic - Full Res, 72 Steps)")]
+        [InspectorName("Ultra (Cinematic - Full Res, 72 Steps, 7 Sun, 4 MS, 140km)")]
         Ultra = 3,
         [InspectorName("Custom")]
         Custom = 4
@@ -46,12 +60,14 @@ namespace PhysicalAtmosphere
 
     public enum VolumetricCloudResolution
     {
-        [InspectorName("Half Resolution (50% - Fastest)")]
+        [InspectorName("Half Resolution (50%)")]
         Half = 0,
         [InspectorName("Three-Quarter Resolution (75%)")]
         ThreeQuarter = 1,
         [InspectorName("Full Resolution (100% - Sharpest)")]
-        Full = 2
+        Full = 2,
+        [InspectorName("Quarter Resolution (25% - Fastest)")]
+        Quarter = 3
     }
 
     public enum MistFogMode
@@ -290,8 +306,17 @@ namespace PhysicalAtmosphere
     {
         public static event System.Action<PhysicalAtmosphereProfile> ProfileChanged;
 
+        [HideInInspector] [SerializeField] private MistFogMode m_PreferredFogMode = MistFogMode.AnalyticScattering;
+        [HideInInspector] [SerializeField] private CloudMode m_PreferredCloudMode = CloudMode.Hybrid;
+
         private void OnValidate()
         {
+            if (qualityTier != AtmosphereQualityTier.Performance)
+            {
+                m_PreferredFogMode = fogMode;
+                if (cloudMode != CloudMode.Off)
+                    m_PreferredCloudMode = cloudMode;
+            }
             ProfileChanged?.Invoke(this);
         }
         // Standard Earth sea-level physical scattering/absorption coefficients (km^-1)
@@ -300,6 +325,10 @@ namespace PhysicalAtmosphere
         public static readonly Vector3 EarthMieScatterCoeff = new Vector3(3.996e-3f, 3.996e-3f, 3.996e-3f);
         public static readonly Vector3 EarthMieAbsorbCoeff = new Vector3(0.440e-3f, 0.440e-3f, 0.440e-3f);
         public static readonly Vector3 EarthOzoneAbsorbCoeff = new Vector3(0.650e-3f, 1.881e-3f, 0.085e-3f);
+
+        [Header("Overall Quality Preset")]
+        [Tooltip("Master quality tier applied across Skybox, Aerial Perspective, Mist, and Volumetric Clouds (preserved across all Sky Presets).")]
+        public AtmosphereQualityTier qualityTier = AtmosphereQualityTier.High;
 
         [Header("Sun")]
         [Tooltip("Extra-atmospheric solar irradiance driving sky luminance.")]
@@ -465,59 +494,221 @@ namespace PhysicalAtmosphere
         public VolumetricCloudQuality volumetricCloudQuality = VolumetricCloudQuality.High;
 
         [Tooltip("Raymarch steps per volumetric cloud layer (used when Quality = Custom).")]
-        [Range(12, 96)] public int volumetricCloudSteps = 60;
+        [Range(12, 96)] public int volumetricCloudSteps = 56;
 
         [Tooltip("3D sun-marching self-shadow steps inside volumetric clouds (used when Quality = Custom).")]
-        [Range(3, 8)] public int volumetricCloudSunSteps = 6;
+        [Range(2, 8)] public int volumetricCloudSunSteps = 6;
+
+        [Tooltip("Multi-scattering octaves inside volumetric clouds (2 = fastest, 4 = richest translucency; used when Quality = Custom).")]
+        [Range(2, 4)] public int volumetricCloudMsOctaves = 4;
+
+        [Tooltip("Max volumetric cloud raymarch horizon distance in km (55 km = fastest, 110-140 km = full horizon; used when Quality = Custom).")]
+        [Range(40f, 160f)] public float volumetricCloudMaxHorizonKm = 110f;
 
         [Tooltip("Enable high-frequency 3D Worley detail erosion on volumetric clouds (used when Quality = Custom).")]
         public bool volumetricCloudDetailErosion = true;
 
-        [Tooltip("Render resolution for Volumetric 3D clouds (used when Quality = Custom; Half & ThreeQuarter use depth-aware bilateral upsampling).")]
-        public VolumetricCloudResolution volumetricCloudResolution = VolumetricCloudResolution.Half;
+        [Tooltip("Enable 2x2 temporal checkerboard reprojection (4x fewer raymarched cloud pixels per frame; used when Quality = Custom).")]
+        public bool volumetricCloudTemporalReprojection = false;
+
+        [Tooltip("Render resolution for Volumetric 3D clouds (used when Quality = Custom; Quarter, Half & ThreeQuarter use depth-aware bilateral upsampling).")]
+        public VolumetricCloudResolution volumetricCloudResolution = VolumetricCloudResolution.ThreeQuarter;
 
         [Tooltip("Strength of overhead cloud shadows projected into Volumetric Mist (from layers with Cast Mist Shadows enabled).")]
         [Range(0f, 1f)] public float cloudShadowInMist = 0.7f;
 
-        public void GetResolvedVolumetricCloudQuality(out int steps, out int sunSteps, out bool detailErosion, out VolumetricCloudResolution resolution)
+        public void GetResolvedVolumetricCloudQuality(
+            out int steps,
+            out int sunSteps,
+            out bool detailErosion,
+            out VolumetricCloudResolution resolution)
+        {
+            GetResolvedVolumetricCloudQuality(out steps, out sunSteps, out _, out _, out detailErosion, out _, out _, out resolution);
+        }
+
+        public void GetResolvedVolumetricCloudQuality(
+            out int steps,
+            out int sunSteps,
+            out int msOctaves,
+            out float maxHorizonKm,
+            out bool detailErosion,
+            out bool temporalReprojection,
+            out bool fastWeather,
+            out VolumetricCloudResolution resolution)
         {
             switch (volumetricCloudQuality)
             {
                 case VolumetricCloudQuality.Low:
+                    // Performance Tier: Quarter-Res + 2x2 Temporal Reprojection + 2 Sun Steps + 2 MS Octaves + 55 km Cap + Fast Weather (No 3D Erosion)
                     steps = 24;
-                    sunSteps = 4;
+                    sunSteps = 2;
+                    msOctaves = 2;
+                    maxHorizonKm = 55f;
                     detailErosion = false;
-                    resolution = VolumetricCloudResolution.Half;
+                    temporalReprojection = true;
+                    fastWeather = true;
+                    resolution = VolumetricCloudResolution.Quarter;
                     break;
 
                 case VolumetricCloudQuality.Medium:
+                    // Medium Tier: Half-Res + 2x2 Temporal Reprojection + 40 Steps + 4 Sun Steps + 3 MS Octaves + 85 km Cap + 3D Erosion
                     steps = 40;
-                    sunSteps = 5;
+                    sunSteps = 4;
+                    msOctaves = 3;
+                    maxHorizonKm = 85f;
                     detailErosion = true;
+                    temporalReprojection = true;
+                    fastWeather = false;
                     resolution = VolumetricCloudResolution.Half;
                     break;
 
                 case VolumetricCloudQuality.High:
+                    // High Tier (Exact Current Baseline): 75% Res, No Temporal Ghosting, 56 Steps, 6 Sun Steps, 4 MS Octaves, 110 km Horizon, Full 3D Erosion
                     steps = 56;
                     sunSteps = 6;
+                    msOctaves = 4;
+                    maxHorizonKm = 110f;
                     detailErosion = true;
+                    temporalReprojection = false;
+                    fastWeather = false;
                     resolution = VolumetricCloudResolution.ThreeQuarter;
                     break;
 
                 case VolumetricCloudQuality.Ultra:
+                    // Ultra Tier: Full 100% Native Res, 72 Steps, 7 Sun Steps, 4 MS Octaves, 140 km Horizon, Full 3D Erosion
                     steps = 72;
                     sunSteps = 7;
+                    msOctaves = 4;
+                    maxHorizonKm = 140f;
                     detailErosion = true;
+                    temporalReprojection = false;
+                    fastWeather = false;
                     resolution = VolumetricCloudResolution.Full;
                     break;
 
                 case VolumetricCloudQuality.Custom:
                 default:
                     steps = Mathf.Clamp(volumetricCloudSteps, 12, 96);
-                    sunSteps = Mathf.Clamp(volumetricCloudSunSteps, 3, 8);
+                    sunSteps = Mathf.Clamp(volumetricCloudSunSteps, 2, 8);
+                    msOctaves = Mathf.Clamp(volumetricCloudMsOctaves, 2, 4);
+                    maxHorizonKm = Mathf.Clamp(volumetricCloudMaxHorizonKm, 40f, 160f);
                     detailErosion = volumetricCloudDetailErosion;
+                    temporalReprojection = volumetricCloudTemporalReprojection;
+                    fastWeather = !volumetricCloudDetailErosion;
                     resolution = volumetricCloudResolution;
                     break;
+            }
+        }
+
+        /// <summary>
+        /// Applies a unified Performance / Medium / High / Ultra quality tier across Skybox,
+        /// Aerial Perspective, Fog/Mist, and Volumetric Clouds without losing your Sky Preset's
+        /// preferred volumetric fog or cloud modes when switching between Performance and higher tiers.
+        /// </summary>
+        public void ApplyQualityTier(AtmosphereQualityTier tier)
+        {
+            // Snapshot current volumetric modes before entering Performance so switching back
+            // to Medium / High / Ultra cleanly restores them!
+            if (tier == AtmosphereQualityTier.Performance && qualityTier != AtmosphereQualityTier.Performance)
+            {
+                m_PreferredFogMode = fogMode;
+                if (cloudMode != CloudMode.Off)
+                    m_PreferredCloudMode = cloudMode;
+            }
+
+            qualityTier = tier;
+
+            switch (tier)
+            {
+                case AtmosphereQualityTier.Performance:
+                    useSkyViewLUT = true;
+                    raymarchSteps = 16;
+                    aerialRaymarchSteps = 8;
+                    // Performance uses strictly non-volumetric fog & non-volumetric layered clouds!
+                    if (fogMode == MistFogMode.Volumetric)
+                        fogMode = MistFogMode.AnalyticScattering;
+                    if (cloudMode == CloudMode.Volumetric3D || cloudMode == CloudMode.Hybrid)
+                        cloudMode = CloudMode.ProceduralLayered;
+                    mistRaymarchSteps = 10;
+                    mistHalfResolution = true;
+                    volumetricCloudQuality = VolumetricCloudQuality.Low;
+                    volumetricCloudSteps = 24;
+                    volumetricCloudSunSteps = 2;
+                    volumetricCloudMsOctaves = 2;
+                    volumetricCloudMaxHorizonKm = 55f;
+                    volumetricCloudDetailErosion = false;
+                    volumetricCloudTemporalReprojection = true;
+                    volumetricCloudResolution = VolumetricCloudResolution.Quarter;
+                    break;
+
+                case AtmosphereQualityTier.Medium:
+                    RestorePreferredVolumetricModes();
+                    useSkyViewLUT = true;
+                    raymarchSteps = 24;
+                    aerialRaymarchSteps = 12;
+                    mistRaymarchSteps = 12;
+                    mistHalfResolution = true;
+                    volumetricCloudQuality = VolumetricCloudQuality.Medium;
+                    volumetricCloudSteps = 40;
+                    volumetricCloudSunSteps = 4;
+                    volumetricCloudMsOctaves = 3;
+                    volumetricCloudMaxHorizonKm = 85f;
+                    volumetricCloudDetailErosion = true;
+                    volumetricCloudTemporalReprojection = true;
+                    volumetricCloudResolution = VolumetricCloudResolution.Half;
+                    break;
+
+                case AtmosphereQualityTier.High:
+                    // Preserves the current baseline High settings
+                    RestorePreferredVolumetricModes();
+                    useSkyViewLUT = true;
+                    raymarchSteps = 32;
+                    aerialRaymarchSteps = 18;
+                    mistRaymarchSteps = 16;
+                    mistHalfResolution = false;
+                    volumetricCloudQuality = VolumetricCloudQuality.High;
+                    volumetricCloudSteps = 56;
+                    volumetricCloudSunSteps = 6;
+                    volumetricCloudMsOctaves = 4;
+                    volumetricCloudMaxHorizonKm = 110f;
+                    volumetricCloudDetailErosion = true;
+                    volumetricCloudTemporalReprojection = false;
+                    volumetricCloudResolution = VolumetricCloudResolution.ThreeQuarter;
+                    break;
+
+                case AtmosphereQualityTier.Ultra:
+                    RestorePreferredVolumetricModes();
+                    useSkyViewLUT = false;
+                    raymarchSteps = 64;
+                    aerialRaymarchSteps = 24;
+                    mistRaymarchSteps = 24;
+                    mistHalfResolution = false;
+                    volumetricCloudQuality = VolumetricCloudQuality.Ultra;
+                    volumetricCloudSteps = 72;
+                    volumetricCloudSunSteps = 7;
+                    volumetricCloudMsOctaves = 4;
+                    volumetricCloudMaxHorizonKm = 140f;
+                    volumetricCloudDetailErosion = true;
+                    volumetricCloudTemporalReprojection = false;
+                    volumetricCloudResolution = VolumetricCloudResolution.Full;
+                    break;
+
+                case AtmosphereQualityTier.Custom:
+                default:
+                    volumetricCloudQuality = VolumetricCloudQuality.Custom;
+                    break;
+            }
+        }
+
+        private void RestorePreferredVolumetricModes()
+        {
+            if (fogMode != MistFogMode.Off && m_PreferredFogMode == MistFogMode.Volumetric)
+                fogMode = MistFogMode.Volumetric;
+
+            if (cloudMode != CloudMode.Off &&
+                (m_PreferredCloudMode == CloudMode.Hybrid || m_PreferredCloudMode == CloudMode.Volumetric3D))
+            {
+                cloudMode = m_PreferredCloudMode;
             }
         }
 
@@ -1130,6 +1321,18 @@ namespace PhysicalAtmosphere
                     suggestedAzimuth = 135f;
                     break;
             }
+
+            // Snapshot this Sky Preset's native fog/cloud intent BEFORE applying the active Quality Tier
+            // so switching Performance -> Medium/High/Ultra always restores Volumetric fog & clouds!
+            m_PreferredFogMode = fogMode;
+            if (cloudMode != CloudMode.Off && qualityTier != AtmosphereQualityTier.Performance)
+                m_PreferredCloudMode = cloudMode;
+            else if (m_PreferredCloudMode == CloudMode.Off || m_PreferredCloudMode == CloudMode.ProceduralLayered)
+                m_PreferredCloudMode = CloudMode.Hybrid;
+
+            // Re-apply the active Quality Tier so every Sky Preset automatically respects Performance / Medium / High / Ultra!
+            if (qualityTier != AtmosphereQualityTier.Custom)
+                ApplyQualityTier(qualityTier);
         }
     }
 }

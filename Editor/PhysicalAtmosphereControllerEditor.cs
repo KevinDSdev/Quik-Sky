@@ -47,11 +47,29 @@ namespace PhysicalAtmosphere.Editor
                 EditorGUILayout.Space(4);
             }
 
-            // Quick Presets Bar (10 built-in atmospheric presets)
+            // Quick Presets Bar (10 built-in atmospheric presets + unified Quality Tier dropdown)
             if (ctrl.profile != null)
             {
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
                 EditorGUILayout.LabelField("Quick Atmosphere Presets", EditorStyles.boldLabel);
+
+                // Quality Preset Dropdown (Performance / Medium / High / Ultra / Custom)
+                // Affects every Sky Preset automatically and preserves High as the default baseline!
+                EditorGUI.BeginChangeCheck();
+                var newTier = (AtmosphereQualityTier)EditorGUILayout.EnumPopup(
+                    new GUIContent("Quality Preset", "Applies Performance, Medium, High (Default), or Ultra quality across Skybox, Aerial Perspective, Mist, and Volumetric Clouds for any Sky Preset."),
+                    ctrl.profile.qualityTier);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    Undo.RecordObject(ctrl.profile, $"Set Atmosphere Quality ({newTier})");
+                    ctrl.profile.ApplyQualityTier(newTier);
+                    EditorUtility.SetDirty(ctrl.profile);
+                    ctrl.MarkAllDirty();
+                    ctrl.UpdateAtmosphere(forceImmediate: true);
+                    SceneView.RepaintAll();
+                }
+
+                EditorGUILayout.Space(3);
 
                 EditorGUILayout.BeginHorizontal();
                 DrawPresetButton(ctrl, "Clear Midday", AtmospherePreset.EarthClearMidday);

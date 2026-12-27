@@ -405,7 +405,8 @@ Shader "PhysicalAtmosphere/AerialPerspective"
         }
 
         // ====================================================================
-        // Pass 2: Quality-Scaled Full 3D Volumetric Clouds (Half / 3/4 Res)
+        // Pass 2: Quality-Scaled Full 3D Volumetric Clouds (Quarter / Half / 3/4 Res)
+        // Supports optional [3.2] 2x2 Temporal Checkerboard sub-pixel offset!
         // Outputs (cloudInScatter.rgb * skyExposure, cloudTransmittance).
         // ====================================================================
         Pass
@@ -426,12 +427,27 @@ Shader "PhysicalAtmosphere/AerialPerspective"
 
             Texture2D<float4> _PATransmittanceLUT;
             Texture2D<float4> _PAMultiScatteringLUT;
+            // x: bayerX (0/1), y: bayerY (0/1), z: fullCloudTargetWidth (0 = non-temporal), w: fullCloudTargetHeight
+            float4 _PA_CloudTemporalParams;
 
             float4 FragVolumetricClouds(Varyings input) : SV_Target
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
 
                 float2 screenUV = input.texcoord;
+                float2 jitterPixelPos = input.positionCS.xy;
+
+                // [3.2] When Temporal 2x2 Reprojection is active, Pass 2 runs at 1/2 x 1/2 of the cloud target
+                // (4x fewer raymarched pixels!) and evaluates the active Bayer sub-pixel inside each 2x2 block!
+                if (_PA_CloudTemporalParams.z > 0.5)
+                {
+                    float2 subPixel = floor(input.positionCS.xy);
+                    float2 targetPixel = subPixel * 2.0 + _PA_CloudTemporalParams.xy;
+                    screenUV = saturate((targetPixel + 0.5) / max(float2(1.0, 1.0), _PA_CloudTemporalParams.zw));
+                    TransformNormalizedScreenUV(screenUV);
+                    jitterPixelPos = targetPixel;
+                }
+
                 float rawDepth = SampleSceneDepth(screenUV);
 
                 #if UNITY_REVERSED_Z
@@ -469,10 +485,111 @@ Shader "PhysicalAtmosphere/AerialPerspective"
                     _PATransmittanceLUT,
                     _PAMultiScatteringLUT,
                     sampler_LinearClamp,
-                    input.positionCS.xy
+                    jitterPixelPos
                 );
 
                 return float4(max(0.0, clouds.luminance * p.skyExposure), saturate(clouds.transmittance));
+            }
+            ENDHLSL
+        }
+
+        // ====================================================================
+        // Pass 3: [3.2] 2x2 Temporal Checkerboard Reprojection & Neighborhood Clamp
+        // Reconstructs full cloud target resolution from 1/4-count Bayer sub-pass
+        // + reprojected previous-frame cloud history with 3x3 AABB anti-ghosting.
+        // ====================================================================
+        Pass
+        {
+            Name "PhysicalAtmosphereVolumetricCloudsReproject"
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex Vert
+            #pragma fragment FragVolumetricCloudsReproject
+
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+
+            TEXTURE2D_X(_PAVolumetricCloudsSubTex);
+            float4 _PAVolumetricCloudsSubTex_TexelSize;
+            TEXTURE2D_X(_PACloudHistoryTex);
+
+            float4 _PA_CloudTemporalParams;  // x: bayerX, y: bayerY, z: cloudW, w: cloudH
+            float4 _PA_CloudHistoryParams;   // x: historyValid (0/1), y: subW, z: subH, w: unused
+            float4x4 _PA_CloudPrevVP;        // Previous frame standard non-flipped (Projection * View) matrix
+
+            float4 FragVolumetricCloudsReproject(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+
+                float2 screenUV = GetNormalizedScreenSpaceUV(input.positionCS);
+                int2 targetPx = int2(floor(input.positionCS.xy));
+                int2 bayerOff = int2(round(_PA_CloudTemporalParams.xy));
+                bool isFreshPixel = ((targetPx.x & 1) == bayerOff.x) && ((targetPx.y & 1) == bayerOff.y);
+
+                // Exact integer texel load from Pass 2 sub-buffer (zero UV Y-flip ambiguity on any API!)
+                int2 subMaxPx = max(int2(0, 0), int2(round(_PA_CloudHistoryParams.yz)) - 1);
+                int2 subCenterPx = clamp(targetPx >> 1, int2(0, 0), subMaxPx);
+
+                float4 freshSample = LOAD_TEXTURE2D_X(_PAVolumetricCloudsSubTex, subCenterPx);
+
+                if (_PA_CloudHistoryParams.x < 0.5)
+                    return freshSample;
+
+                // 3x3 neighborhood AABB clamp prevents ghosting/trails during fast camera pans
+                float4 minCol = freshSample;
+                float4 maxCol = freshSample;
+                [unroll]
+                for (int dy = -1; dy <= 1; ++dy)
+                {
+                    [unroll]
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        if (dx == 0 && dy == 0) continue;
+                        int2 nbPx = clamp(subCenterPx + int2(dx, dy), int2(0, 0), subMaxPx);
+                        float4 nb = LOAD_TEXTURE2D_X(_PAVolumetricCloudsSubTex, nbPx);
+                        minCol = min(minCol, nb);
+                        maxCol = max(maxCol, nb);
+                    }
+                }
+
+                // Reproject cloud ray into previous frame's screen UV using exact URP ComputeNormalizedDeviceCoordinates
+                float rawDepth = SampleSceneDepth(screenUV);
+                #if UNITY_REVERSED_Z
+                    bool isSky = (rawDepth <= 1e-6);
+                #else
+                    bool isSky = (rawDepth >= 1.0 - 1e-6);
+                #endif
+
+                float3 camPos = _WorldSpaceCameraPos.xyz;
+                float3 reprojWorldPos;
+                if (isSky)
+                {
+                    float3 midWorld = ComputeWorldSpacePosition(screenUV, 0.5, UNITY_MATRIX_I_VP);
+                    float3 viewDir = normalize(midWorld - camPos);
+                    reprojWorldPos = camPos + viewDir * 12000.0;
+                }
+                else
+                {
+                    reprojWorldPos = ComputeWorldSpacePosition(screenUV, rawDepth, UNITY_MATRIX_I_VP);
+                }
+
+                float4 prevClip = mul(_PA_CloudPrevVP, float4(reprojWorldPos, 1.0));
+                if (prevClip.w <= 1e-4)
+                    return freshSample;
+
+                float2 prevUV = ComputeNormalizedDeviceCoordinates(reprojWorldPos, _PA_CloudPrevVP);
+                if (prevUV.x < 0.002 || prevUV.x > 0.998 || prevUV.y < 0.002 || prevUV.y > 0.998)
+                    return freshSample;
+
+                float4 historySample = SAMPLE_TEXTURE2D_X_LOD(_PACloudHistoryTex, sampler_LinearClamp, prevUV, 0);
+                float4 clampedHist = clamp(historySample, minCol, maxCol);
+
+                if (isFreshPixel)
+                    return lerp(clampedHist, freshSample, 0.85);
+                else
+                    return lerp(clampedHist, freshSample, 0.08);
             }
             ENDHLSL
         }

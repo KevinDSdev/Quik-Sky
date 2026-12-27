@@ -68,6 +68,7 @@ namespace PhysicalAtmosphere
         public static readonly int PropCloudLayerLight = Shader.PropertyToID("_PA_CloudLayerLight");
         public static readonly int PropCloudLayerTint = Shader.PropertyToID("_PA_CloudLayerTint");
         public static readonly int PropVolCloudQuality = Shader.PropertyToID("_PA_VolCloudQuality");
+        public static readonly int PropVolCloudParams = Shader.PropertyToID("_PA_VolCloudParams");
         public static readonly int PropStarParams = Shader.PropertyToID("_PA_StarParams");
         public static readonly int PropMilkyWayParams = Shader.PropertyToID("_PA_MilkyWayParams");
         public static readonly int PropMoonDirection = Shader.PropertyToID("_PA_MoonDirection");
@@ -761,13 +762,24 @@ namespace PhysicalAtmosphere
                 m_CloudTintArr[i]  = new Vector4(tintLin.r, tintLin.g, tintLin.b, l.castMistShadows ? 1.0f : 0.0f);
             }
 
-            profile.GetResolvedVolumetricCloudQuality(out int volSteps, out int volSunSteps, out bool volDetail, out VolumetricCloudResolution volRes);
-            float usesScaledPass = (volRes != VolumetricCloudResolution.Full) ? 1.0f : 0.0f;
+            profile.GetResolvedVolumetricCloudQuality(
+                out int volSteps,
+                out int volSunSteps,
+                out int volMsOctaves,
+                out float volMaxHorizonKm,
+                out bool volDetail,
+                out bool volTemporal,
+                out bool volFastWeather,
+                out VolumetricCloudResolution volRes);
+
+            // Uses scaled/bilateral pass whenever resolution != Full OR Temporal 2x2 Reprojection is enabled
+            float usesScaledOrTemporalPass = (volRes != VolumetricCloudResolution.Full || volTemporal) ? 1.0f : 0.0f;
             // [2.1] Pack lowest active cloud altitude in .w for instant foreground depth early-out
             float minCloudAltKm = (activeCount > 0) ? Mathf.Max(0.25f, m_SortedCloudLayers[0].altitudeKm) : 0.0f;
 
             Shader.SetGlobalVector(PropCloudGlobal, new Vector4(cloudModeVal, activeCount, profile.cloudShadowInMist, minCloudAltKm));
-            Shader.SetGlobalVector(PropVolCloudQuality, new Vector4(volSteps, volSunSteps, volDetail ? 1.0f : 0.0f, usesScaledPass));
+            Shader.SetGlobalVector(PropVolCloudQuality, new Vector4(volSteps, volSunSteps, volDetail ? 1.0f : 0.0f, usesScaledOrTemporalPass));
+            Shader.SetGlobalVector(PropVolCloudParams, new Vector4(volMaxHorizonKm, volMsOctaves, volTemporal ? 1.0f : 0.0f, volFastWeather ? 1.0f : 0.0f));
             Shader.SetGlobalVectorArray(PropCloudLayerGeom, m_CloudGeomArr);
             Shader.SetGlobalVectorArray(PropCloudLayerShape, m_CloudShapeArr);
             Shader.SetGlobalVectorArray(PropCloudLayerWind, m_CloudWindArr);

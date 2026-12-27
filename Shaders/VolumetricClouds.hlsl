@@ -27,8 +27,10 @@ Texture3D<float> _PACloudNoise3D;
 Texture3D<float4> _PACloudErosion3D;
 #endif
 
-// x: raymarchSteps (16..96), y: sunSteps (3..8), z: detailErosionEnabled (0/1), w: scaledResFlag (1 = bilateral upsample)
+// x: raymarchSteps (16..96), y: sunSteps (2..8), z: detailErosionEnabled (0/1), w: scaledResFlag (1 = bilateral upsample)
 float4 _PA_VolCloudQuality;
+// x: maxHorizonKm (40..160), y: msOctaves (2..4), z: temporalEnabled (0/1), w: fastWeatherFlag (0/1)
+float4 _PA_VolCloudParams;
 
 float PA_CloudRemap(float v, float lo, float hi)
 {
@@ -161,11 +163,20 @@ PACloudWeatherCache SampleCloudWeatherEnvelope(
         return wc;
 
     // 2 rotated octaves at irrational ratio (1 : 2.137) + domain warp -> zero grid rows across 150+ km
+    // [4.2] Performance tier (fastWeatherFlag >= 0.5) skips the 2nd weather fetch for 2x faster weather sampling
     float2 wUV0 = stretchedXZ * (0.0115 * macroScale);
     float4 w0 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, wUV0, 0);
-    float2 wWarp = (w0.ga - 0.5) * 0.26;
-    float2 wUV1 = mul(PA_LAYER_ROT, wUV0 + wWarp) * 2.137 + float2(0.37, 0.61);
-    float4 w1 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, wUV1, 0);
+    float4 w1;
+    if (_PA_VolCloudParams.w >= 0.5)
+    {
+        w1 = w0.gbar;
+    }
+    else
+    {
+        float2 wWarp = (w0.ga - 0.5) * 0.26;
+        float2 wUV1 = mul(PA_LAYER_ROT, wUV0 + wWarp) * 2.137 + float2(0.37, 0.61);
+        w1 = _PACloudNoiseTex.SampleLevel(sampler_LinearRepeat, wUV1, 0);
+    }
 
     float weatherCov = saturate(w0.r * 0.58 + w1.r * 0.42);
     float towerPotential = saturate(w0.g * 0.55 + w1.b * 0.45);
@@ -355,8 +366,10 @@ PACloudResult EvaluateVolumetricClouds3D(
     float2 camHorizKm = camPosWS.xz * (p.worldMetersToKm * 0.001);
 
     int baseSteps = clamp((int)round(_PA_VolCloudQuality.x), 16, 96);
-    int sunSteps  = clamp((int)round(_PA_VolCloudQuality.y), 3, 8);
+    int sunSteps  = clamp((int)round(_PA_VolCloudQuality.y), 2, 8);
     bool useDetail = (_PA_VolCloudQuality.z >= 0.5);
+    float maxHorizonKm = (_PA_VolCloudParams.x > 1.0) ? clamp(_PA_VolCloudParams.x, 40.0, 160.0) : 110.0;
+    int msOctaves = (_PA_VolCloudParams.y > 0.5) ? clamp((int)round(_PA_VolCloudParams.y), 2, 4) : 4;
 
     float cosTheta = dot(viewDir, p.sunDirection);
     float phaseSoft = lerp(1.0 / (4.0 * PI), CornetteShanksPhase(cosTheta, 0.32), 0.5);
@@ -451,8 +464,8 @@ PACloudResult EvaluateVolumetricClouds3D(
             continue;
         tExit = min(tExit, maxSceneDistKm);
 
-        // Reach far toward the horizon (up to 110 km) with distance-adaptive step sizing!
-        float maxRayDist = min(tExit, tEnter + 110.0);
+        // [4.4] Configurable horizon distance cap (55 km on Performance, 85 km Medium, 110 km High, 140 km Ultra)
+        float maxRayDist = min(tExit, tEnter + maxHorizonKm);
         float marchSpan = maxRayDist - tEnter;
         if (marchSpan <= 0.005)
             continue;
@@ -648,7 +661,7 @@ PACloudResult EvaluateVolumetricClouds3D(
                 float tauSun = sunOD * sunExtinctionScale;
 
                 // ------------------------------------------------------------
-                // 4-Octave Multi-Scattering (Oz Volumes / Hillaire) + Beer-Powder
+                // [4.3] Configurable Multi-Scattering Octaves (2..4) + Beer-Powder
                 // ------------------------------------------------------------
                 float directScatter = 0.0;
                 float aPow = 1.0;
@@ -656,7 +669,8 @@ PACloudResult EvaluateVolumetricClouds3D(
                 [unroll]
                 for (int oct = 0; oct < 4; ++oct)
                 {
-                    directScatter += bPow * phaseOct[oct] * exp(-tauSun * aPow);
+                    if (oct < msOctaves)
+                        directScatter += bPow * phaseOct[oct] * exp(-tauSun * aPow);
                     aPow *= msAtten;
                     bPow *= msContrib;
                 }

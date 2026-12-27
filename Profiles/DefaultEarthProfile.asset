@@ -12,22 +12,25 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 23ea8769a48e1e84caa4df16aa45797f, type: 3}
   m_Name: DefaultEarthProfile
   m_EditorClassIdentifier: PhysicalAtmosphere.Runtime::PhysicalAtmosphere.PhysicalAtmosphereProfile
+  m_PreferredFogMode: 1
+  m_PreferredCloudMode: 3
+  qualityTier: 1
   solarIrradiance: 28
   sunTint: {r: 1, g: 0.985, b: 0.96, a: 1}
   sunAngularDiameter: 0.533
   sunDiscIntensity: 18
   sunLimbDarkening: 0.78
-  rayleighDensity: 1
+  rayleighDensity: 1.05
   rayleighTint: {r: 1, g: 1, b: 1, a: 1}
   rayleighScaleHeightKm: 8
-  mieDensity: 1.35
-  mieTint: {r: 1, g: 0.98, b: 0.95, a: 1}
+  mieDensity: 1.65
+  mieTint: {r: 1, g: 0.86, b: 0.88, a: 1}
   mieAbsorptionScale: 1
-  mieScaleHeightKm: 1.35
-  mieAnisotropy: 0.78
+  mieScaleHeightKm: 1.6
+  mieAnisotropy: 0.72
   mieBackscatterAnisotropy: -0.15
-  mieBackscatterBlend: 0.22
-  ozoneDensity: 1.05
+  mieBackscatterBlend: 0.28
+  ozoneDensity: 1.75
   ozoneTint: {r: 1, g: 1, b: 1, a: 1}
   ozoneCenterAltitudeKm: 25
   ozoneHalfWidthKm: 15
@@ -35,68 +38,92 @@ MonoBehaviour:
   atmosphereHeightKm: 100
   baseAltitudeKm: 0.2
   worldMetersToKm: 1
-  multiScatteringStrength: 1.05
-  groundAlbedo: {r: 0.32, g: 0.33, b: 0.34, a: 1}
+  multiScatteringStrength: 1.35
+  groundAlbedo: {r: 0.28, g: 0.26, b: 0.3, a: 1}
   groundHazeStrength: 1
   enableAerialPerspective: 1
-  aerialDistanceScale: 2.2
+  aerialDistanceScale: 5.5
   aerialStartDistanceMeters: 0
   aerialMaxOpacity: 1
-  aerialMieBoost: 1
+  aerialMieBoost: 1.35
   aerialHeightFalloffBoost: 1
-  aerialRaymarchSteps: 18
+  aerialRaymarchSteps: 12
   fogMode: 1
-  mistDensity: 0.0012
+  mistDensity: 0.006
   mistAlbedo: {r: 0.95, g: 0.97, b: 1, a: 1}
   mistBaseHeight: 0
-  mistHeightFalloff: 12
+  mistHeightFalloff: 14
   mistMaxDistance: 600
   mistStartDistance: 0
   mistAnisotropy: 0.78
-  mistSunScatterIntensity: 2.2
+  mistSunScatterIntensity: 2.4
   mistAmbientIntensity: 1
   mistShadowStrength: 0.95
-  mistNoiseStrength: 0.3
+  mistNoiseStrength: 0.5
   mistNoiseScale: 0.015
   mistWindSpeed: {x: 1.5, y: 0.15, z: 0.6}
-  mistRaymarchSteps: 16
-  mistHalfResolution: 0
+  mistRaymarchSteps: 12
+  mistHalfResolution: 1
   cloudMode: 3
-  volumetricCloudQuality: 2
-  volumetricCloudSteps: 56
-  volumetricCloudSunSteps: 6
+  volumetricCloudQuality: 1
+  volumetricCloudSteps: 40
+  volumetricCloudSunSteps: 4
+  volumetricCloudMsOctaves: 3
+  volumetricCloudMaxHorizonKm: 85
   volumetricCloudDetailErosion: 1
-  volumetricCloudResolution: 1
+  volumetricCloudTemporalReprojection: 1
+  volumetricCloudResolution: 0
   cloudShadowInMist: 0.7
   cloudLayers:
-  - name: Cumulus (Towering 3D)
+  - name: Stratocumulus (Layered Banks)
     enabled: 1
     renderMode: 1
-    shapeType: 0
-    altitudeKm: 1.8
-    coverage: 0.2
-    density: 0.95
-    softness: 0.3
-    thicknessKm: 2.8
-    scale: 1
-    detailStrength: 0.82
-    stretch: 1
-    windDirectionDeg: 20
-    windSpeedKmPerSec: 0.02
-    seedOffset: {x: 0, y: 0}
-    sunLightIntensity: 1.45
+    shapeType: 1
+    altitudeKm: 4.4
+    coverage: 0.36
+    density: 1.05
+    softness: 0.48
+    thicknessKm: 1.3
+    scale: 0.95
+    detailStrength: 0.68
+    stretch: 1.45
+    windDirectionDeg: 32
+    windSpeedKmPerSec: 0.026
+    seedOffset: {x: 5.3, y: -3.1}
+    sunLightIntensity: 1.65
     ambientIntensity: 1
-    silverLining: 1.35
-    translucency: 0.95
+    silverLining: 1.25
+    translucency: 1.25
     tint: {r: 1, g: 1, b: 1, a: 1}
     castMistShadows: 1
+  - name: Altocumulus (Dappled Twilight)
+    enabled: 1
+    renderMode: 0
+    shapeType: 3
+    altitudeKm: 6.6
+    coverage: 0.46
+    density: 0.85
+    softness: 0.42
+    thicknessKm: 0.85
+    scale: 1.3
+    detailStrength: 0.7
+    stretch: 1.35
+    windDirectionDeg: 48
+    windSpeedKmPerSec: 0.032
+    seedOffset: {x: 27.6, y: -1.3999996}
+    sunLightIntensity: 1.7
+    ambientIntensity: 1.05
+    silverLining: 1.35
+    translucency: 1.35
+    tint: {r: 1, g: 1, b: 1, a: 1}
+    castMistShadows: 0
   - name: Cirrus (High Feathery Wisps)
     enabled: 1
     renderMode: 0
     shapeType: 4
-    altitudeKm: 10.5
-    coverage: 0.34
-    density: 0.4
+    altitudeKm: 10.8
+    coverage: 0.5
+    density: 0.55
     softness: 0.65
     thicknessKm: 0.45
     scale: 0.85
@@ -104,7 +131,7 @@ MonoBehaviour:
     stretch: 1.85
     windDirectionDeg: 60
     windSpeedKmPerSec: 0.045
-    seedOffset: {x: 32.9, y: -4.4999995}
+    seedOffset: {x: 44.6, y: 3.4000006}
     sunLightIntensity: 1.35
     ambientIntensity: 0.95
     silverLining: 1.1
@@ -128,8 +155,8 @@ MonoBehaviour:
   moonEarthshine: 0.35
   moonTint: {r: 0.86, g: 0.91, b: 1, a: 1}
   moonLightBaseIntensity: 0.38
-  skyExposure: 1.35
-  raymarchSteps: 16
+  skyExposure: 1.75
+  raymarchSteps: 24
   useSkyViewLUT: 1
   nightAirglowColor: {r: 0.0025, g: 0.0045, b: 0.0095, a: 1}
   sunLightBaseIntensity: 3.8

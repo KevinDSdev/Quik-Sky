@@ -63,6 +63,111 @@ namespace PhysicalAtmosphere.Editor
             Debug.Log("[Physical Atmosphere] Quick Setup complete! Try the preset buttons in the Physical Atmosphere Inspector.");
         }
 
+        [MenuItem("Tools/Physical Atmosphere/Remove from Current Scene (Restore Default Sky)", priority = 2)]
+        public static void RemoveFromCurrentScene()
+        {
+            Undo.IncrementCurrentGroup();
+            int undoGroup = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Remove Physical Atmosphere from Scene");
+
+            int removedCount = 0;
+
+            // 1. Remove all PhysicalAtmosphereController objects from the active scene
+            PhysicalAtmosphereController[] controllers = UnityEngine.Object.FindObjectsByType<PhysicalAtmosphereController>();
+            Light primaryDirLight = null;
+            foreach (var ctrl in controllers)
+            {
+                if (ctrl == null)
+                    continue;
+                if (primaryDirLight == null && ctrl.sunLight != null)
+                    primaryDirLight = ctrl.sunLight;
+
+                Undo.DestroyObjectImmediate(ctrl.gameObject);
+                removedCount++;
+            }
+
+            // Also remove any standalone PhysicalAtmosphereTimeOfDay components left behind
+            PhysicalAtmosphereTimeOfDay[] tods = UnityEngine.Object.FindObjectsByType<PhysicalAtmosphereTimeOfDay>();
+            foreach (var tod in tods)
+            {
+                if (tod != null)
+                {
+                    Undo.DestroyObjectImmediate(tod);
+                    removedCount++;
+                }
+            }
+
+            // 2. Remove Global Volumes added by Physical Atmosphere (AgX Volume + root Global Volume prefab)
+            var rootVolumePrefab = AssetDatabase.LoadAssetAtPath<GameObject>(RootGlobalVolumePrefabPath);
+            var rootVolumeProfile = rootVolumePrefab != null && rootVolumePrefab.TryGetComponent<Volume>(out var pv) ? pv.sharedProfile : null;
+            var agxVolumeProfile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(DefaultVolumeProfilePath);
+
+            Volume[] volumes = UnityEngine.Object.FindObjectsByType<Volume>();
+            foreach (var v in volumes)
+            {
+                if (v == null)
+                    continue;
+
+                bool isAgxVol = v.gameObject.name == "Atmosphere Post-Process Volume (AgX)" ||
+                                (agxVolumeProfile != null && v.sharedProfile == agxVolumeProfile);
+                bool isRootPrefabVol = (rootVolumePrefab != null && PrefabUtility.GetCorrespondingObjectFromSource(v.gameObject) == rootVolumePrefab) ||
+                                       (rootVolumeProfile != null && v.sharedProfile == rootVolumeProfile);
+
+                if (isAgxVol || isRootPrefabVol)
+                {
+                    Undo.DestroyObjectImmediate(v.gameObject);
+                    removedCount++;
+                }
+            }
+
+            // 3. Reset directional light to clean neutral Unity URP default lighting (don't delete the user's sun light!)
+            if (primaryDirLight == null)
+                primaryDirLight = RenderSettings.sun;
+            if (primaryDirLight == null)
+            {
+                Light[] lights = UnityEngine.Object.FindObjectsByType<Light>();
+                foreach (var l in lights)
+                {
+                    if (l != null && l.type == LightType.Directional)
+                    {
+                        primaryDirLight = l;
+                        break;
+                    }
+                }
+            }
+
+            if (primaryDirLight != null)
+            {
+                Undo.RecordObject(primaryDirLight, "Restore Default Sun Light");
+                Undo.RecordObject(primaryDirLight.transform, "Restore Default Sun Rotation");
+                primaryDirLight.color = new Color(1.0f, 0.95686275f, 0.8392157f, 1.0f);
+                primaryDirLight.intensity = 2.0f;
+                primaryDirLight.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+                EditorUtility.SetDirty(primaryDirLight);
+            }
+
+            // 4. Restore Unity's built-in Default-Skybox & clean RenderSettings
+            Material defaultSkybox = AssetDatabase.GetBuiltinExtraResource<Material>("Default-Skybox.mat");
+            RenderSettings.skybox = defaultSkybox;
+            RenderSettings.sun = primaryDirLight;
+            RenderSettings.ambientMode = AmbientMode.Skybox;
+            RenderSettings.ambientIntensity = 1.0f;
+            RenderSettings.defaultReflectionMode = DefaultReflectionMode.Skybox;
+            RenderSettings.customReflectionTexture = null;
+            RenderSettings.fog = false;
+
+            // 5. Clear global atmosphere shader switches so no residual state lingers
+            Shader.SetGlobalVector(PhysicalAtmosphereController.PropAerialParams2, Vector4.zero);
+            Shader.SetGlobalVector(PhysicalAtmosphereController.PropMistParams, Vector4.zero);
+            Shader.SetGlobalVector(PhysicalAtmosphereController.PropCloudGlobal, Vector4.zero);
+
+            DynamicGI.UpdateEnvironment();
+            Undo.CollapseUndoOperations(undoGroup);
+            SceneView.RepaintAll();
+
+            Debug.Log($"[Physical Atmosphere] Removed {removedCount} object(s) from the current scene and restored Unity's default Skybox & lighting.");
+        }
+
         [MenuItem("Tools/Physical Atmosphere/Create All Preset Profile Assets", priority = 20)]
         public static void CreateAllPresetProfiles()
         {

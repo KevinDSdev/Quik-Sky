@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -38,6 +39,7 @@ namespace PhysicalAtmosphere
 
         protected override void Dispose(bool disposing)
         {
+            m_AerialPass?.Dispose();
             CoreUtils.Destroy(m_AerialMaterial);
             m_AerialMaterial = null;
         }
@@ -82,8 +84,8 @@ namespace PhysicalAtmosphere
 
             if ((profile.enableAerialPerspective || fogActive || volumetricCloudsActive) && EnsureAerialMaterial())
             {
-                profile.GetResolvedVolumetricCloudQuality(out _, out _, out _, out VolumetricCloudResolution volCloudRes);
-                m_AerialPass.Setup(controller, m_AerialMaterial, profile.enableAerialPerspective, volumetricMistActive, profile.mistHalfResolution, volumetricCloudsActive, volCloudRes);
+                profile.GetResolvedVolumetricCloudQuality(out _, out _, out _, out _, out _, out bool volTemporal, out _, out VolumetricCloudResolution volCloudRes);
+                m_AerialPass.Setup(controller, m_AerialMaterial, profile.enableAerialPerspective, volumetricMistActive, profile.mistHalfResolution, volumetricCloudsActive, volCloudRes, volTemporal);
                 renderer.EnqueuePass(m_AerialPass);
             }
         }
@@ -150,6 +152,11 @@ namespace PhysicalAtmosphere
         {
             private static readonly int PropVolumetricMistTex = Shader.PropertyToID("_PAVolumetricMistTex");
             private static readonly int PropVolumetricCloudsTex = Shader.PropertyToID("_PAVolumetricCloudsTex");
+            private static readonly int PropVolumetricCloudsSubTex = Shader.PropertyToID("_PAVolumetricCloudsSubTex");
+            private static readonly int PropCloudHistoryTex = Shader.PropertyToID("_PACloudHistoryTex");
+            private static readonly int PropCloudTemporalParams = Shader.PropertyToID("_PA_CloudTemporalParams");
+            private static readonly int PropCloudHistoryParams = Shader.PropertyToID("_PA_CloudHistoryParams");
+            private static readonly int PropCloudPrevVP = Shader.PropertyToID("_PA_CloudPrevVP");
             private static readonly int PropAerialFroxelLut = Shader.PropertyToID("_PAAerialFroxelLUT");
             private static readonly int PropAerialFroxelLutRW = Shader.PropertyToID("_PAAerialFroxelLUT_RW");
             private static readonly int PropFroxelCamPos = Shader.PropertyToID("_PA_FroxelCamPos");
@@ -159,9 +166,53 @@ namespace PhysicalAtmosphere
             private static readonly int PropFroxelRayTR = Shader.PropertyToID("_PA_FroxelRayTR");
             private static readonly int PropAerialFroxelParams = Shader.PropertyToID("_PA_AerialFroxelParams");
 
+            private static readonly Vector2[] Bayer2x2Offsets =
+            {
+                new Vector2(0f, 0f),
+                new Vector2(1f, 1f),
+                new Vector2(1f, 0f),
+                new Vector2(0f, 1f)
+            };
+
+            private sealed class CameraCloudHistory
+            {
+                public RTHandle historyA;
+                public RTHandle historyB;
+                public int width;
+                public int height;
+                public int frameIndex;
+                public bool pingPong;
+                public bool valid;
+                public Matrix4x4 prevVP;
+                public Vector3 prevCamPos;
+
+                public void EnsureSize(int w, int h)
+                {
+                    if (historyA != null && historyB != null && width == w && height == h)
+                        return;
+
+                    Release();
+                    width = w;
+                    height = h;
+                    historyA = RTHandles.Alloc(w, h, format: GraphicsFormat.R16G16B16A16_SFloat, filterMode: FilterMode.Bilinear, wrapMode: TextureWrapMode.Clamp, name: "PA_CloudHistoryA");
+                    historyB = RTHandles.Alloc(w, h, format: GraphicsFormat.R16G16B16A16_SFloat, filterMode: FilterMode.Bilinear, wrapMode: TextureWrapMode.Clamp, name: "PA_CloudHistoryB");
+                    valid = false;
+                }
+
+                public void Release()
+                {
+                    if (historyA != null) { RTHandles.Release(historyA); historyA = null; }
+                    if (historyB != null) { RTHandles.Release(historyB); historyB = null; }
+                    valid = false;
+                }
+            }
+
+            private readonly Dictionary<EntityId, CameraCloudHistory> m_CloudHistories = new Dictionary<EntityId, CameraCloudHistory>(4);
+
             private readonly ProfilingSampler m_AerialFroxelSampler = new ProfilingSampler("PhysicalAtmosphere.AerialFroxelLUT");
             private readonly ProfilingSampler m_MistHalfResSampler = new ProfilingSampler("PhysicalAtmosphere.VolumetricMistHalfRes");
             private readonly ProfilingSampler m_VolCloudsSampler = new ProfilingSampler("PhysicalAtmosphere.VolumetricClouds");
+            private readonly ProfilingSampler m_VolCloudsReprojectSampler = new ProfilingSampler("PhysicalAtmosphere.VolumetricCloudsReproject");
 
             private PhysicalAtmosphereController m_Controller;
             private Material m_Material;
@@ -170,13 +221,21 @@ namespace PhysicalAtmosphere
             private bool m_MistHalfRes;
             private bool m_VolCloudsActive;
             private VolumetricCloudResolution m_VolCloudRes;
+            private bool m_VolCloudsTemporal;
 
             public AerialPerspectivePass()
             {
                 profilingSampler = new ProfilingSampler("PhysicalAtmosphere.AerialAndComposite");
             }
 
-            public void Setup(PhysicalAtmosphereController controller, Material material, bool aerialActive, bool mistActive, bool mistHalfRes, bool volCloudsActive, VolumetricCloudResolution volCloudRes)
+            public void Dispose()
+            {
+                foreach (var kv in m_CloudHistories)
+                    kv.Value?.Release();
+                m_CloudHistories.Clear();
+            }
+
+            public void Setup(PhysicalAtmosphereController controller, Material material, bool aerialActive, bool mistActive, bool mistHalfRes, bool volCloudsActive, VolumetricCloudResolution volCloudRes, bool volCloudsTemporal)
             {
                 m_Controller = controller;
                 m_Material = material;
@@ -185,6 +244,7 @@ namespace PhysicalAtmosphere
                 m_MistHalfRes = mistHalfRes;
                 m_VolCloudsActive = volCloudsActive;
                 m_VolCloudRes = volCloudRes;
+                m_VolCloudsTemporal = volCloudsTemporal;
             }
 
             private class FroxelPassData
@@ -205,6 +265,16 @@ namespace PhysicalAtmosphere
             {
                 public Material material;
                 public int passIndex;
+                public Vector4 temporalParams;
+            }
+
+            private class ReprojectPassData
+            {
+                public Material material;
+                public RTHandle historyReadRT;
+                public Vector4 temporalParams;
+                public Vector4 historyParams;
+                public Matrix4x4 prevVP;
             }
 
             private class CompositePassData
@@ -339,33 +409,140 @@ namespace PhysicalAtmosphere
                     }
                 }
 
-                // Optional Pass 2: Quality-Scaled Full 3D Volumetric Clouds (Half or Three-Quarter Res)
-                if (m_VolCloudsActive && m_VolCloudRes != VolumetricCloudResolution.Full)
+                // Optional Pass 2 (+ Pass 3): Quality-Scaled & Optional [3.2] 2x2 Temporal Reprojected Volumetric Clouds
+                if (m_VolCloudsActive && (m_VolCloudRes != VolumetricCloudResolution.Full || m_VolCloudsTemporal))
                 {
-                    float scale = (m_VolCloudRes == VolumetricCloudResolution.ThreeQuarter) ? 0.75f : 0.5f;
-                    var cloudDesc = sourceDesc;
-                    cloudDesc.name = "_PAVolumetricCloudsTex";
-                    cloudDesc.width = Mathf.Max(1, Mathf.RoundToInt(sourceDesc.width * scale));
-                    cloudDesc.height = Mathf.Max(1, Mathf.RoundToInt(sourceDesc.height * scale));
-                    cloudDesc.colorFormat = GraphicsFormat.R16G16B16A16_SFloat;
-                    cloudDesc.clearBuffer = false;
-                    cloudDesc.msaaSamples = MSAASamples.None;
-
-                    cloudsTex = renderGraph.CreateTexture(cloudDesc);
-
-                    using (var builder = renderGraph.AddRasterRenderPass<SubPassData>("PhysicalAtmosphere.VolumetricClouds", out var cloudData, m_VolCloudsSampler))
+                    float scale = m_VolCloudRes switch
                     {
-                        cloudData.material = m_Material;
-                        cloudData.passIndex = 2;
+                        VolumetricCloudResolution.Quarter => 0.25f,
+                        VolumetricCloudResolution.Half => 0.50f,
+                        VolumetricCloudResolution.ThreeQuarter => 0.75f,
+                        _ => 1.0f
+                    };
 
-                        builder.UseTexture(resourcesData.cameraDepthTexture, AccessFlags.Read);
-                        builder.SetRenderAttachment(cloudsTex, 0, AccessFlags.Write);
-                        builder.SetGlobalTextureAfterPass(cloudsTex, PropVolumetricCloudsTex);
+                    int cloudW = Mathf.Max(2, Mathf.RoundToInt(sourceDesc.width * scale));
+                    int cloudH = Mathf.Max(2, Mathf.RoundToInt(sourceDesc.height * scale));
 
-                        builder.SetRenderFunc(static (SubPassData data, RasterGraphContext context) =>
+                    var cameraData = frameData.Get<UniversalCameraData>();
+                    Camera cam = cameraData.camera;
+
+                    if (m_VolCloudsTemporal && cam != null)
+                    {
+                        EntityId camId = cam.GetEntityId();
+                        if (!m_CloudHistories.TryGetValue(camId, out var history))
                         {
-                            Blitter.BlitTexture(context.cmd, new Vector4(1f, 1f, 0f, 0f), data.material, data.passIndex);
-                        });
+                            history = new CameraCloudHistory();
+                            m_CloudHistories[camId] = history;
+                        }
+
+                        history.EnsureSize(cloudW, cloudH);
+
+                        Vector3 camPos = cam.transform.position;
+                        bool historyValid = history.valid && (camPos - history.prevCamPos).sqrMagnitude < 2500f;
+
+                        Vector2 bayer = Bayer2x2Offsets[history.frameIndex & 3];
+                        int subW = Mathf.Max(1, (cloudW + 1) / 2);
+                        int subH = Mathf.Max(1, (cloudH + 1) / 2);
+
+                        var subDesc = sourceDesc;
+                        subDesc.name = "_PAVolumetricCloudsSubTex";
+                        subDesc.width = subW;
+                        subDesc.height = subH;
+                        subDesc.colorFormat = GraphicsFormat.R16G16B16A16_SFloat;
+                        subDesc.clearBuffer = false;
+                        subDesc.msaaSamples = MSAASamples.None;
+
+                        TextureHandle subTex = renderGraph.CreateTexture(subDesc);
+                        Vector4 temporalParams = new Vector4(bayer.x, bayer.y, cloudW, cloudH);
+
+                        // Pass 2: 1/4-count Bayer 2x2 Volumetric Cloud Sub-Pass (4x fewer raymarched pixels!)
+                        using (var builder = renderGraph.AddRasterRenderPass<SubPassData>("PhysicalAtmosphere.VolumetricCloudsSub", out var subData, m_VolCloudsSampler))
+                        {
+                            subData.material = m_Material;
+                            subData.passIndex = 2;
+                            subData.temporalParams = temporalParams;
+
+                            builder.UseTexture(resourcesData.cameraDepthTexture, AccessFlags.Read);
+                            builder.SetRenderAttachment(subTex, 0, AccessFlags.Write);
+                            builder.SetGlobalTextureAfterPass(subTex, PropVolumetricCloudsSubTex);
+
+                            builder.SetRenderFunc(static (SubPassData data, RasterGraphContext context) =>
+                            {
+                                data.material.SetVector(PropCloudTemporalParams, data.temporalParams);
+                                Blitter.BlitTexture(context.cmd, new Vector4(1f, 1f, 0f, 0f), data.material, data.passIndex);
+                            });
+                        }
+
+                        RTHandle readRT = history.pingPong ? history.historyA : history.historyB;
+                        RTHandle writeRT = history.pingPong ? history.historyB : history.historyA;
+
+                        TextureHandle histReadHandle = renderGraph.ImportTexture(readRT);
+                        TextureHandle histWriteHandle = renderGraph.ImportTexture(writeRT);
+
+                        // Pass 3: Reproject History + 3x3 Neighborhood Clamp -> Full Cloud Target Resolution
+                        using (var builder = renderGraph.AddRasterRenderPass<ReprojectPassData>("PhysicalAtmosphere.VolumetricCloudsReproject", out var repData, m_VolCloudsReprojectSampler))
+                        {
+                            repData.material = m_Material;
+                            repData.historyReadRT = readRT;
+                            repData.temporalParams = temporalParams;
+                            repData.historyParams = new Vector4(historyValid ? 1f : 0f, subW, subH, 0f);
+                            repData.prevVP = history.prevVP;
+
+                            builder.UseTexture(resourcesData.cameraDepthTexture, AccessFlags.Read);
+                            builder.UseTexture(subTex, AccessFlags.Read);
+                            if (historyValid)
+                                builder.UseTexture(histReadHandle, AccessFlags.Read);
+
+                            builder.SetRenderAttachment(histWriteHandle, 0, AccessFlags.Write);
+                            builder.SetGlobalTextureAfterPass(histWriteHandle, PropVolumetricCloudsTex);
+
+                            builder.SetRenderFunc(static (ReprojectPassData data, RasterGraphContext context) =>
+                            {
+                                if (data.historyReadRT != null && data.historyReadRT.rt != null)
+                                    data.material.SetTexture(PropCloudHistoryTex, data.historyReadRT.rt);
+                                data.material.SetVector(PropCloudTemporalParams, data.temporalParams);
+                                data.material.SetVector(PropCloudHistoryParams, data.historyParams);
+                                data.material.SetMatrix(PropCloudPrevVP, data.prevVP);
+                                Blitter.BlitTexture(context.cmd, new Vector4(1f, 1f, 0f, 0f), data.material, 3);
+                            });
+                        }
+
+                        cloudsTex = histWriteHandle;
+
+                        history.prevVP = GL.GetGPUProjectionMatrix(cameraData.GetProjectionMatrix(), true) * cameraData.GetViewMatrix();
+                        history.prevCamPos = camPos;
+                        history.pingPong = !history.pingPong;
+                        history.frameIndex++;
+                        history.valid = true;
+                    }
+                    else
+                    {
+                        var cloudDesc = sourceDesc;
+                        cloudDesc.name = "_PAVolumetricCloudsTex";
+                        cloudDesc.width = cloudW;
+                        cloudDesc.height = cloudH;
+                        cloudDesc.colorFormat = GraphicsFormat.R16G16B16A16_SFloat;
+                        cloudDesc.clearBuffer = false;
+                        cloudDesc.msaaSamples = MSAASamples.None;
+
+                        cloudsTex = renderGraph.CreateTexture(cloudDesc);
+
+                        using (var builder = renderGraph.AddRasterRenderPass<SubPassData>("PhysicalAtmosphere.VolumetricClouds", out var cloudData, m_VolCloudsSampler))
+                        {
+                            cloudData.material = m_Material;
+                            cloudData.passIndex = 2;
+                            cloudData.temporalParams = Vector4.zero;
+
+                            builder.UseTexture(resourcesData.cameraDepthTexture, AccessFlags.Read);
+                            builder.SetRenderAttachment(cloudsTex, 0, AccessFlags.Write);
+                            builder.SetGlobalTextureAfterPass(cloudsTex, PropVolumetricCloudsTex);
+
+                            builder.SetRenderFunc(static (SubPassData data, RasterGraphContext context) =>
+                            {
+                                data.material.SetVector(PropCloudTemporalParams, data.temporalParams);
+                                Blitter.BlitTexture(context.cmd, new Vector4(1f, 1f, 0f, 0f), data.material, data.passIndex);
+                            });
+                        }
                     }
                 }
 

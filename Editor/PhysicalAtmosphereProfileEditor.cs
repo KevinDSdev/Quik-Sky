@@ -21,11 +21,25 @@ namespace PhysicalAtmosphere.Editor
             var profile = (PhysicalAtmosphereProfile)target;
             serializedObject.Update();
 
-            // Preset Library Grid (10 built-in presets; hidden when embedded under Controller's top preset bar)
+            // Preset Library Grid (10 built-in presets + Quality Tier dropdown; hidden when embedded under Controller's top preset bar)
             if (ShowPresetButtons)
             {
                 EditorGUILayout.BeginVertical(EditorStyles.helpBox);
                 EditorGUILayout.LabelField("Load Atmosphere Preset", EditorStyles.boldLabel);
+
+                EditorGUI.BeginChangeCheck();
+                var newTier = (AtmosphereQualityTier)EditorGUILayout.EnumPopup(
+                    new GUIContent("Quality Preset", "Applies Performance, Medium, High (Default), or Ultra quality across Skybox, Aerial Perspective, Mist, and Volumetric Clouds for any Sky Preset."),
+                    profile.qualityTier);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    Undo.RecordObject(profile, $"Set Atmosphere Quality ({newTier})");
+                    profile.ApplyQualityTier(newTier);
+                    NotifyProfileEdited(profile);
+                    serializedObject.Update();
+                }
+
+                EditorGUILayout.Space(3);
 
                 EditorGUILayout.BeginHorizontal();
                 DrawPresetButton(profile, "Clear Midday", AtmospherePreset.EarthClearMidday);
@@ -152,7 +166,10 @@ namespace PhysicalAtmosphere.Editor
                         {
                             DrawProp("volumetricCloudSteps");
                             DrawProp("volumetricCloudSunSteps");
+                            DrawProp("volumetricCloudMsOctaves");
+                            DrawProp("volumetricCloudMaxHorizonKm");
                             DrawProp("volumetricCloudDetailErosion");
+                            DrawProp("volumetricCloudTemporalReprojection");
                             DrawProp("volumetricCloudResolution");
                         }
                         EditorGUI.indentLevel--;
