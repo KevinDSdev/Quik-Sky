@@ -118,6 +118,16 @@ namespace PhysicalAtmosphere
         [Tooltip("When no separate Moon Light is assigned, smoothly hand over Sun Light to cast cool moonlight once the sun sets below the horizon.")]
         public bool allowSunLightNightMoonFallback = true;
 
+        // Editable manual overrides for Sun & Moon light intensity/color (edited directly in the Live Lighting box!)
+        [HideInInspector] public bool overrideSunIntensity = false;
+        [HideInInspector] [Min(0f)] public float manualSunIntensity = 3.8f;
+        [HideInInspector] public bool overrideSunColor = false;
+        [HideInInspector] public Color manualSunColor = Color.white;
+        [HideInInspector] public bool overrideMoonIntensity = false;
+        [HideInInspector] [Min(0f)] public float manualMoonIntensity = 0.38f;
+        [HideInInspector] public bool overrideMoonColor = false;
+        [HideInInspector] public Color manualMoonColor = new Color(0.86f, 0.91f, 1f, 1f);
+
         [Header("Skybox & Scene Lighting Sync")]
         [Tooltip("Automatically assign skyboxMaterial to RenderSettings.skybox.")]
         public bool syncRenderSettingsSkybox = true;
@@ -860,6 +870,11 @@ namespace PhysicalAtmosphere
                 out float moonIntensity
             );
 
+            Color finalSunColor = overrideSunColor ? manualSunColor : sunColor;
+            float finalSunIntensity = overrideSunIntensity ? Mathf.Max(0f, manualSunIntensity) : sunIntensity;
+            Color finalMoonColor = overrideMoonColor ? manualMoonColor : moonColor;
+            float finalMoonIntensity = overrideMoonIntensity ? Mathf.Max(0f, manualMoonIntensity) : moonIntensity;
+
             // Dedicated Moon Light if assigned
             if (moonLight != null)
             {
@@ -867,18 +882,19 @@ namespace PhysicalAtmosphere
                 if (moonForward.sqrMagnitude > 1e-6f)
                     moonLight.transform.rotation = Quaternion.LookRotation(moonForward, Vector3.up);
                 moonLight.useColorTemperature = false;
-                moonLight.color = moonColor;
-                moonLight.intensity = moonIntensity;
+                moonLight.color = finalMoonColor;
+                moonLight.intensity = finalMoonIntensity;
             }
 
             // Seamless 1-light night handover: when Sun is below horizon & no separate Moon Light exists,
-            // cast soft cool moonlight from Sun Light (only when ElevationAndAzimuth mode owns rotation!)
+            // cast soft cool moonlight from Sun Light (skipped if user manually overrode Sun Intensity!)
             bool useNightMoonFallback =
+                !overrideSunIntensity &&
                 moonLight == null &&
                 allowSunLightNightMoonFallback &&
                 sunControlMode == SunControlMode.ElevationAndAzimuth &&
                 sunIntensity <= 0.001f &&
-                moonIntensity > 0.001f;
+                finalMoonIntensity > 0.001f;
 
             if (useNightMoonFallback)
             {
@@ -886,8 +902,8 @@ namespace PhysicalAtmosphere
                 if (moonForward.sqrMagnitude > 1e-6f)
                     sunLight.transform.rotation = Quaternion.LookRotation(moonForward, Vector3.up);
                 sunLight.useColorTemperature = false;
-                sunLight.color = moonColor;
-                sunLight.intensity = moonIntensity;
+                sunLight.color = finalMoonColor;
+                sunLight.intensity = finalMoonIntensity;
                 return;
             }
 
@@ -899,8 +915,8 @@ namespace PhysicalAtmosphere
             }
 
             sunLight.useColorTemperature = false;
-            sunLight.color = sunColor;
-            sunLight.intensity = sunIntensity;
+            sunLight.color = finalSunColor;
+            sunLight.intensity = finalSunIntensity;
         }
 
         private void SyncAmbientLighting(bool forceImmediate)

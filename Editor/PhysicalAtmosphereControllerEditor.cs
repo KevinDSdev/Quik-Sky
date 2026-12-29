@@ -132,15 +132,123 @@ namespace PhysicalAtmosphere.Editor
                     out Color moonColor,
                     out float moonIntensity);
 
-                using (new EditorGUI.DisabledScope(true))
+                // Fully editable Live Sun & Moon Light Controls (zero greyed-out fields!)
+                // Editing any field switches it to manual override; click "Auto" to return to physical auto-sync.
+                Color displayedSunColor = ctrl.overrideSunColor ? ctrl.manualSunColor : sunColor;
+                float displayedSunIntensity = ctrl.overrideSunIntensity ? ctrl.manualSunIntensity : sunIntensity;
+
+                EditorGUILayout.BeginHorizontal();
+                EditorGUI.BeginChangeCheck();
+                Color nextSunColor = EditorGUILayout.ColorField(
+                    new GUIContent(ctrl.overrideSunColor ? "Sun Color (Manual)" : "Attenuated Sun Color",
+                        "Directly edit the Sun Directional Light color. Click Auto to return to atmospheric attenuation."),
+                    displayedSunColor);
+                if (EditorGUI.EndChangeCheck())
                 {
-                    EditorGUILayout.ColorField("Attenuated Sun Color", sunColor);
-                    EditorGUILayout.FloatField("Computed Sun Intensity", sunIntensity);
-                    if (ctrl.profile.enableMoon)
+                    Undo.RecordObject(ctrl, "Set Manual Sun Color");
+                    ctrl.overrideSunColor = true;
+                    ctrl.manualSunColor = nextSunColor;
+                    ctrl.MarkAllDirty();
+                    ctrl.UpdateAtmosphere(forceImmediate: true);
+                    EditorUtility.SetDirty(ctrl);
+                    SceneView.RepaintAll();
+                }
+                if (ctrl.overrideSunColor && GUILayout.Button("Auto", EditorStyles.miniButton, GUILayout.Width(42)))
+                {
+                    Undo.RecordObject(ctrl, "Reset Sun Color to Auto");
+                    ctrl.overrideSunColor = false;
+                    ctrl.MarkAllDirty();
+                    ctrl.UpdateAtmosphere(forceImmediate: true);
+                    EditorUtility.SetDirty(ctrl);
+                    SceneView.RepaintAll();
+                }
+                EditorGUILayout.EndHorizontal();
+
+                EditorGUILayout.BeginHorizontal();
+                EditorGUI.BeginChangeCheck();
+                float nextSunIntensity = Mathf.Max(0f, EditorGUILayout.FloatField(
+                    new GUIContent(ctrl.overrideSunIntensity ? "Sun Intensity (Manual)" : "Sun Intensity",
+                        "Directly set the Sun Directional Light intensity. Click Auto to return to physical attenuation."),
+                    displayedSunIntensity));
+                if (EditorGUI.EndChangeCheck())
+                {
+                    Undo.RecordObject(ctrl, "Set Manual Sun Intensity");
+                    ctrl.overrideSunIntensity = true;
+                    ctrl.manualSunIntensity = nextSunIntensity;
+                    ctrl.MarkAllDirty();
+                    ctrl.UpdateAtmosphere(forceImmediate: true);
+                    EditorUtility.SetDirty(ctrl);
+                    SceneView.RepaintAll();
+                }
+                if (ctrl.overrideSunIntensity && GUILayout.Button("Auto", EditorStyles.miniButton, GUILayout.Width(42)))
+                {
+                    Undo.RecordObject(ctrl, "Reset Sun Intensity to Auto");
+                    ctrl.overrideSunIntensity = false;
+                    ctrl.MarkAllDirty();
+                    ctrl.UpdateAtmosphere(forceImmediate: true);
+                    EditorUtility.SetDirty(ctrl);
+                    SceneView.RepaintAll();
+                }
+                EditorGUILayout.EndHorizontal();
+
+                if (ctrl.profile.enableMoon)
+                {
+                    Color displayedMoonColor = ctrl.overrideMoonColor ? ctrl.manualMoonColor : moonColor;
+                    float displayedMoonIntensity = ctrl.overrideMoonIntensity ? ctrl.manualMoonIntensity : moonIntensity;
+
+                    EditorGUILayout.BeginHorizontal();
+                    EditorGUI.BeginChangeCheck();
+                    Color nextMoonColor = EditorGUILayout.ColorField(
+                        new GUIContent(ctrl.overrideMoonColor ? "Moon Color (Manual)" : "Attenuated Moon Color",
+                            "Directly edit the Moon Directional Light color. Click Auto to return to atmospheric attenuation."),
+                        displayedMoonColor);
+                    if (EditorGUI.EndChangeCheck())
                     {
-                        EditorGUILayout.ColorField("Attenuated Moon Color", moonColor);
-                        EditorGUILayout.LabelField("Moon Phase / Light Intensity", $"{Mathf.RoundToInt(ctrl.MoonPhaseIllumination * 100f)}% illuminated  |  {moonIntensity:F3}");
+                        Undo.RecordObject(ctrl, "Set Manual Moon Color");
+                        ctrl.overrideMoonColor = true;
+                        ctrl.manualMoonColor = nextMoonColor;
+                        ctrl.MarkAllDirty();
+                        ctrl.UpdateAtmosphere(forceImmediate: true);
+                        EditorUtility.SetDirty(ctrl);
+                        SceneView.RepaintAll();
                     }
+                    if (ctrl.overrideMoonColor && GUILayout.Button("Auto", EditorStyles.miniButton, GUILayout.Width(42)))
+                    {
+                        Undo.RecordObject(ctrl, "Reset Moon Color to Auto");
+                        ctrl.overrideMoonColor = false;
+                        ctrl.MarkAllDirty();
+                        ctrl.UpdateAtmosphere(forceImmediate: true);
+                        EditorUtility.SetDirty(ctrl);
+                        SceneView.RepaintAll();
+                    }
+                    EditorGUILayout.EndHorizontal();
+
+                    EditorGUILayout.BeginHorizontal();
+                    EditorGUI.BeginChangeCheck();
+                    float nextMoonIntensity = Mathf.Max(0f, EditorGUILayout.FloatField(
+                        new GUIContent(ctrl.overrideMoonIntensity ? $"Moon Intensity ({Mathf.RoundToInt(ctrl.MoonPhaseIllumination * 100f)}% Phase, Manual)" : $"Moon Intensity ({Mathf.RoundToInt(ctrl.MoonPhaseIllumination * 100f)}% Phase)",
+                            "Directly set the Moon Directional Light intensity. Click Auto to return to phase-driven attenuation."),
+                        displayedMoonIntensity));
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        Undo.RecordObject(ctrl, "Set Manual Moon Intensity");
+                        ctrl.overrideMoonIntensity = true;
+                        ctrl.manualMoonIntensity = nextMoonIntensity;
+                        ctrl.MarkAllDirty();
+                        ctrl.UpdateAtmosphere(forceImmediate: true);
+                        EditorUtility.SetDirty(ctrl);
+                        SceneView.RepaintAll();
+                    }
+                    if (ctrl.overrideMoonIntensity && GUILayout.Button("Auto", EditorStyles.miniButton, GUILayout.Width(42)))
+                    {
+                        Undo.RecordObject(ctrl, "Reset Moon Intensity to Auto");
+                        ctrl.overrideMoonIntensity = false;
+                        ctrl.MarkAllDirty();
+                        ctrl.UpdateAtmosphere(forceImmediate: true);
+                        EditorUtility.SetDirty(ctrl);
+                        SceneView.RepaintAll();
+                    }
+                    EditorGUILayout.EndHorizontal();
                 }
 
                 EditorGUILayout.Space(2);
